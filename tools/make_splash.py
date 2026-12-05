@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# Builds host/source-mg/splash_data.h (the boot splash) from host/icons/splash.jpg:
+# (optional: --tile host/icons/watertile.png puts that tile, endlessly repeated and scrolling
+# upward, around the picture instead of the blurred sides; --tile-scale N sizes it, default 4)
+# the picture fitted to 1280x720 (on a blurred, enlarged copy of itself) plus the status texts
+# as 8-bit masks, each zlib-compressed. Run again after changing the picture or the texts.
+# With "--none" in place of the picture (and --tile given) there is no picture at all: the
+# scrolling tile fills the whole screen.
+# With "--plain" in place of the picture it makes a plain dark background instead; that is how
+# host/source-mg/splash_data_default.h (the one in the repository, with no game art) was made:
+#   python3 tools/make_splash.py --plain host/source-mg/splash_data_default.h
+import sys, zlib
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+args = sys.argv[1:]
+tile_path, tile_scale = None, 4
+if "--tile" in args:
+    i = args.index("--tile"); tile_path = args[i + 1]; del args[i:i + 2]
+grad_from, grad_to, grad_deg = 0x00a2ff, 0x2b4288, 40
+if "--gradient" in args:
+    # --gradient TOPLEFT BOTTOMRIGHT DEGREES, e.g. --gradient 00a2ff 2b4288 40 (behind the tile)
+    i = args.index("--gradient"); grad_from, grad_to, grad_deg = int(args[i + 1].lstrip("#"), 16), int(args[i + 2].lstrip("#"), 16), float(args[i + 3]); del args[i:i + 4]
+stuff_paths, stuff_chance = [], 0.45
+while "--stuff" in args:
+    # --stuff PATH (give it more than once for several): small sprites, all the same size,
+    # scattered sparingly in the water under the ripples, tinted by the gradient; --stuff-chance F
+    # (0..1, default 0.45) is how many of the 256x256 cells get one. A picture with no alpha (a
+    # JPEG) has its near-black background made see-through.
+    i = args.index("--stuff"); stuff_paths.append(args[i + 1]); del args[i:i + 2]
+if "--stuff-chance" in args:
+    i = args.index("--stuff-chance"); stuff_chance = float(args[i + 1]); del args[i:i + 2]
+if "--tile-scale" in args:
+    i = args.index("--tile-scale"); tile_scale = int(args[i + 1]); del args[i:i + 2]
+src, out = args[0], args[1]
+W, H = 1280, 720
+if src == "--plain":
+    # a dark vertical gradient, no picture
+    bg = Image.new("RGB", (W, H))
+    bg.putdata([(int(18 + 14 * y / H), int(28 + 22 * y / H), int(40 + 10 * y / H)) for y in range(H) for _ in range(W)])
+elif src == "--none":
+    if not tile_path: sys.exit("--none needs --tile")
+    bg = None  # made from the tile below
+else:
+    art = Image.open(src).convert("RGB").resize((H, H), Image.LANCZOS)
+    # the sides: the picture enlarged to cover the screen, blurred and dimmed
+    cover = Image.open(src).convert("RGB").resize((W, W), Image.LANCZOS).crop((0, (W - H) // 2, W, (W + H) // 2))
+    bg = Image.blend(cover.filter(ImageFilter.GaussianBlur(24)), Image.new("RGB", (W, H), (0, 0, 0)), 0.35)
+    x0 = (W - H) // 2
+    bg.paste(art, (x0, 0))
+tile = None
+if tile_path:
+    # the tile as it is (see-through), enlarged with hard pixel edges, its colour premultiplied;
+    # it's mixed over the background gradient at run time (and the band at the bottom darkened)
+    t = Image.open(tile_path).convert("RGBA").resize((Image.open(tile_path).width * tile_scale, Image.open(tile_path).height * tile_scale), Image.NEAREST)
+    tile = Image.new("RGBA", t.size)
+    tile.putdata([(r * a // 255, g * a // 255, b * a // 255, a) for r, g, b, a in t.getdata()])
+    if bg is None:
+        # a preview: the gradient with the tile over it (not used by the console)
+        import math
+        ca, sa = math.cos(math.radians(grad_deg)), math.sin(math.radians(grad_deg))
+        span = W * ca + H * sa
+        fr = [(grad_from >> s) & 255 for s in (16, 8, 0)]; to = [(grad_to >> s) & 255 for s in (16, 8, 0)]
+        grad = Image.new("RGBA", (W, H))
+        grad.putdata([tuple(round(fr[k] + (to[k] - fr[k]) * ((x * ca + y * sa) / span)) for k in range(3)) + (255,) for y in range(H) for x in range(W)])
+        over = Image.new("RGBA", (W, H))
+        for ty in range(0, H, t.height):
+            for tx in range(0, W, t.width):
+                over.paste(t, (tx, ty))
+        bg = Image.alpha_composite(grad, over).convert("RGB")
+else:
+    # a darker band at the bottom for the text
+    band = Image.new("RGB", (W, 90), (0, 0, 0))
+    bg.paste(Image.blend(bg.crop((0, H - 90, W, H)), band, 0.55), (0, H - 90))
+
+texts = ["Starting up", "Loading mods and game content", "Loading game content"]
+font = ImageFont.load_default(size=34)
+masks = []
+for t in texts:
+    l, tp, r, b = font.getbbox(t)
+    m = Image.new("L", (r + 4, b + 4), 0)
+    ImageDraw.Draw(m).text((2, 2), t, font=font, fill=255)
+    masks.append(m)
+
+def arr(name, data):
+    z = zlib.compress(data, 9)
+    body = ",".join(str(c) for c in z)
+    return f"static const unsigned char {name}[{len(z)}] = {{{body}}};\n", len(z)
+
+with open(out, "w") as f:
+    f.write("// Generated by tools/make_splash.py; do not edit.\n#pragma once\n")
+    f.write(f"#define SPLASH_W {W}\n#define SPLASH_H {H}\n")
+    s, n = arr("splash_bg_z", bg.tobytes()); f.write(s)
+    f.write(f"#define SPLASH_BG_SIZE {W * H * 3}\n")
+    if tile is None and src not in ("--plain", "--none"):
+        f.write("#define SPLASH_PICTURE 1\n")  # a picture of your own, without the game's water
+    if tile is not None and src != "--plain":
+        s, n = arr("splash_tile_z", tile.tobytes()); f.write(s)
+        f.write(f"#define SPLASH_GRAD_FROM 0x{grad_from:06x}\n#define SPLASH_GRAD_TO 0x{grad_to:06x}\n#define SPLASH_GRAD_DEG {grad_deg}\n")
+        if stuff_paths:
+            sprites = []
+            for sp in stuff_paths:
+                im = Image.open(sp)
+                keyed = "A" not in im.getbands()
+                im = im.convert("RGBA")
+                if keyed:
+                    im.putdata([(r, g, b, 0 if max(r, g, b) < 24 else 255) for r, g, b, _ in im.getdata()])
+                if sprites and im.size != sprites[0].size:
+                    sys.exit(f"{sp}: all --stuff sprites must be the same size")
+                sprites.append(im)
+            data = b"".join(im.tobytes() for im in sprites)
+            s2, n = arr("splash_stuff_z", data); f.write(s2)
+            f.write(f"#define SPLASH_STUFF {len(sprites)}\n#define SPLASH_STUFF_W {sprites[0].width}\n#define SPLASH_STUFF_H {sprites[0].height}\n#define SPLASH_STUFF_CHANCE {round(stuff_chance * 256)}\n")
+        f.write(f"#define SPLASH_TILED 1\n#define SPLASH_TILE_PX {tile_scale}\n#define SPLASH_TILE_W {tile.width}\n#define SPLASH_TILE_H {tile.height}\n")
+        art_w = 0 if src == "--none" else H
+        f.write(f"#define SPLASH_ART_X0 {(W - H) // 2}\n#define SPLASH_ART_W {art_w}\n")
+    for i, m in enumerate(masks):
+        s, n = arr(f"splash_text{i}_z", m.tobytes()); f.write(s)
+        f.write(f"#define SPLASH_TEXT{i}_W {m.width}\n#define SPLASH_TEXT{i}_H {m.height}\n")
+if len(args) > 2: bg.save(args[2])
+print("ok", out)

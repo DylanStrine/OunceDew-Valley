@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Stage 3: starts Stardew Valley 1.6 (its own "Stardew Valley.dll", from the player's copy)
+       on the Switch 2 CoreCLR host (host/, built with APP=stardew). No reference to the game:
+       it is loaded by name at run time, so nothing of the game is needed to build this. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>StardewLauncher</AssemblyName>
+    <RootNamespace>StardewLauncher</RootNamespace>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+</Project>

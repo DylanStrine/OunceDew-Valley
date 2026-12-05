@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Stage 4: makes Harmony (SMAPI's MonoMod.Common detours) work on the Switch 2 runtime.
+       Loaded by StardewLauncher in SMAPI mode, before SMAPI starts; see Detours.cs. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>SmapiSwitch</AssemblyName>
+    <RootNamespace>SmapiSwitch</RootNamespace>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <SmapiBin Condition="'$(SmapiBin)' == ''">$(MSBuildThisFileDirectory)../../work/smapi/src/SMAPI/bin/Release</SmapiBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="MonoMod.Common" HintPath="$(SmapiBin)/MonoMod.Common.dll" Private="False" />
+  </ItemGroup>
+</Project>

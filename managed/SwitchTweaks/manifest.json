@@ -1,0 +1,9 @@
+{
+  "Name": "Switch Tweaks",
+  "Author": "stardew-switch2",
+  "Version": "1.0.0",
+  "Description": "Adjustments for running SMAPI on the Switch 2 (streams mod music instead of decoding it all at startup).",
+  "UniqueID": "stardew-switch2.SwitchTweaks",
+  "EntryDll": "SwitchTweaks.dll",
+  "MinimumApiVersion": "4.0.0"
+}

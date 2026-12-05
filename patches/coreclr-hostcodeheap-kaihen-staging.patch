@@ -1,0 +1,70 @@
+diff --git a/src/coreclr/vm/dynamicmethod.cpp b/src/coreclr/vm/dynamicmethod.cpp
+index 6d6741300..08707cdb3 100644
+--- a/src/coreclr/vm/dynamicmethod.cpp
++++ b/src/coreclr/vm/dynamicmethod.cpp
+@@ -605,7 +605,9 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
+                 }
+ 
+                 // check for coalescing
+-                if ((BYTE*)pBlockToInsert + pBlockToInsert->size == (BYTE*)pCurrent)
++                // (Switch 2: pBlockToInsert's fields are read through pBlockToInsertRW, where the
++                // caller and this function wrote them; its RX copy is not published yet.)
++                if ((BYTE*)pBlockToInsert + pBlockToInsertRW->size == (BYTE*)pCurrent)
+                 {
+                     // coalesce with next
+                     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap [0x%p] - Coalesce block [%p, 0x%X] with [%p, 0x%X] - new size 0x%X\n", this,
+@@ -623,8 +625,8 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
+                                                                         pPrevious, pPrevious->size,
+                                                                         pBlockToInsert, pBlockToInsert->size,
+                                                                         pPrevious->size + pBlockToInsert->size));
+-                    previousWriterHolder.GetRW()->pNext = pBlockToInsert->pNext;
+-                    previousWriterHolder.GetRW()->size += pBlockToInsert->size;
++                    previousWriterHolder.GetRW()->pNext = pBlockToInsertRW->pNext;
++                    previousWriterHolder.GetRW()->size += pBlockToInsertRW->size;
+                 }
+ 
+                 return;
+@@ -644,7 +646,7 @@ void HostCodeHeap::AddToFreeList(TrackAllocation *pBlockToInsert, TrackAllocatio
+                                                                 pPrevious, pPrevious->size,
+                                                                 pBlockToInsert, pBlockToInsert->size,
+                                                                 pPrevious->size + pBlockToInsert->size));
+-            previousWriterHolder2.GetRW()->size += pBlockToInsert->size;
++            previousWriterHolder2.GetRW()->size += pBlockToInsertRW->size;
+         }
+         else
+         {
+@@ -761,13 +763,18 @@ HostCodeHeap::TrackAllocation* HostCodeHeap::AllocMemory_NoThrow(size_t header,
+                 return NULL;
+             }
+ 
+-            TrackAllocation *pBlockToInsert = (TrackAllocation*)(void*)m_pLastAvailableCommittedAddr;
+-            ExecutableWriterHolder<TrackAllocation> blockToInsertWriterHolder(pBlockToInsert, sizeof(TrackAllocation));
++            // Switch 2: the RW address is kaiHEN staging, not an alias, so the new block's header
++            // is visible at its RX address only once the writer is released (published).
++            // AllocFromFreeList reads it there, so release the writer first.
++            {
++                TrackAllocation *pBlockToInsert = (TrackAllocation*)(void*)m_pLastAvailableCommittedAddr;
++                ExecutableWriterHolder<TrackAllocation> blockToInsertWriterHolder(pBlockToInsert, sizeof(TrackAllocation));
+ 
+-            blockToInsertWriterHolder.GetRW()->pNext = NULL;
+-            blockToInsertWriterHolder.GetRW()->size = sizeToCommit;
+-            m_pLastAvailableCommittedAddr += sizeToCommit;
+-            AddToFreeList(pBlockToInsert, blockToInsertWriterHolder.GetRW());
++                blockToInsertWriterHolder.GetRW()->pNext = NULL;
++                blockToInsertWriterHolder.GetRW()->size = sizeToCommit;
++                m_pLastAvailableCommittedAddr += sizeToCommit;
++                AddToFreeList(pBlockToInsert, blockToInsertWriterHolder.GetRW());
++            }
+             pTracker = AllocFromFreeList(header, size, alignment, reserveForJumpStubs);
+             _ASSERTE(pTracker != NULL);
+         }
+@@ -856,7 +863,8 @@ void HostCodeHeap::FreeMemForCode(void * codeStart)
+     ExecutableWriterHolder<TrackAllocation> trackerWriterHolder(pTracker, sizeof(TrackAllocation));
+     AddToFreeList(pTracker, trackerWriterHolder.GetRW());
+ 
+-    m_ApproximateLargestBlock += pTracker->size;
++    // Switch 2: read the size through the RW pointer; AddToFreeList may have just changed it there.
++    m_ApproximateLargestBlock += trackerWriterHolder.GetRW()->size;
+ 
+     m_AllocationCount--;
+     LOG((LF_BCL, LL_INFO100, "Level2 - CodeHeap released [0x%p, vt(0x%x)] - ref count %d\n", this, *(size_t*)this, m_AllocationCount));

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A small SMAPI mod with Switch 2 adjustments (see ModEntry.cs). Built against our SMAPI and
+       the game's assemblies in dist/ (compile references only; nothing of the game is copied). -->
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>SwitchTweaks</AssemblyName>
+    <RootNamespace>SwitchTweaks</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../../dist/switch/stardew</GameDir>
+    <SmapiBin Condition="'$(SmapiBin)' == ''">$(MSBuildThisFileDirectory)../../work/smapi/src/SMAPI/bin/Release</SmapiBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="StardewModdingAPI" HintPath="$(SmapiBin)/StardewModdingAPI.dll" Private="False" />
+    <Reference Include="0Harmony" HintPath="$(SmapiBin)/0Harmony.dll" Private="False" />
+    <Reference Include="Stardew Valley" HintPath="$(GameDir)/Stardew Valley.dll" Private="False" />
+    <Reference Include="StardewValley.GameData" HintPath="$(GameDir)/StardewValley.GameData.dll" Private="False" />
+    <None Include="manifest.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

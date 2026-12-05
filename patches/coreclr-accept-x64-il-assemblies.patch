@@ -1,0 +1,39 @@
+diff --git a/src/coreclr/binder/assemblybindercommon.cpp b/src/coreclr/binder/assemblybindercommon.cpp
+index 6bd3d1653a8..2f3c6cd3e0b 100644
+--- a/src/coreclr/binder/assemblybindercommon.cpp
++++ b/src/coreclr/binder/assemblybindercommon.cpp
+@@ -1326,6 +1326,16 @@ BOOL AssemblyBinderCommon::IsValidArchitecture(PEKIND kArchitecture)
+         peMSIL;
+ #endif
+ 
++#if defined(TARGET_SWITCH2) && defined(TARGET_ARM64)
++    // Switch 2: also take assemblies marked for x64. Stardew Valley's macOS build (run there
++    // under Rosetta) compiles "Stardew Valley.dll" as IL-only with the x64 platform target, which
++    // only sets the PE machine field; its code is IL like any AnyCPU assembly. Without this the
++    // binder refused it with CLR_E_BIND_ARCHITECTURE_MISMATCH ("The assembly architecture is not
++    // compatible with the current process architecture"). Mods built for x64 are the same.
++    if (kArchitecture == peAMD64)
++        return TRUE;
++#endif
++
+     return (kArchitecture == processArchitecture);
+ }
+ 
+diff --git a/src/coreclr/vm/peassembly.cpp b/src/coreclr/vm/peassembly.cpp
+index 8594e62c9a0..ddd5a7a2a5c 100644
+--- a/src/coreclr/vm/peassembly.cpp
++++ b/src/coreclr/vm/peassembly.cpp
+@@ -42,6 +42,13 @@ static void ValidatePEFileMachineType(PEAssembly *pPEAssembly)
+     if (actualMachineType == IMAGE_FILE_MACHINE_I386 && ((peKind & (peILonly | pe32BitRequired)) == peILonly))
+         return;    // Image is marked CPU-agnostic.
+ 
++#if defined(TARGET_SWITCH2) && defined(TARGET_ARM64)
++    // Switch 2: IL-only images marked for x64 hold only IL (Stardew Valley's macOS assemblies);
++    // see AssemblyBinderCommon::IsValidArchitecture.
++    if (actualMachineType == IMAGE_FILE_MACHINE_AMD64 && (peKind & peILonly))
++        return;
++#endif
++
+     if (actualMachineType != IMAGE_FILE_MACHINE_NATIVE && actualMachineType != IMAGE_FILE_MACHINE_NATIVE_NI)
+     {
+ #ifdef TARGET_AMD64

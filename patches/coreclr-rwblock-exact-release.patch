@@ -1,0 +1,229 @@
+diff --git a/src/coreclr/inc/executableallocator.h b/src/coreclr/inc/executableallocator.h
+index 25f41cbe4..7a63f1c97 100644
+--- a/src/coreclr/inc/executableallocator.h
++++ b/src/coreclr/inc/executableallocator.h
+@@ -147,10 +147,10 @@ private:
+ 
+     // Find existing RW block that maps the whole specified range of RX memory.
+     // Return NULL if no such block exists.
+-    void* FindRWBlock(void* baseRX, size_t size, CacheableMapping cacheMapping);
++    void* FindRWBlock(void* baseRX, size_t size, CacheableMapping cacheMapping, BlockRW** ppBlock = NULL);
+ 
+     // Add RW block to the list of existing RW blocks
+-    bool AddRWBlock(void* baseRW, void* baseRX, size_t size, CacheableMapping cacheMapping);
++    bool AddRWBlock(void* baseRW, void* baseRX, size_t size, CacheableMapping cacheMapping, BlockRW** ppBlock = NULL);
+ 
+     // Remove RW block from the list of existing RW blocks and return the base
+     // address and size the underlying memory was mapped at.
+@@ -261,11 +261,13 @@ public:
+ 
+     void ReleaseData(void* pData);
+ 
+-    // Map the specified block of executable memory as RW
+-    void* MapRW(void* pRX, size_t size, CacheableMapping cacheMapping);
++    // Map the specified block of executable memory as RW. If pMapping is given, it receives
++    // the RW block used, for UnmapRW (Switch 2: see ExecutableWriterHolder::m_mapping).
++    void* MapRW(void* pRX, size_t size, CacheableMapping cacheMapping, void** pMapping = NULL);
+ 
+-    // Unmap the RW mapping at the specified address
+-    void UnmapRW(void* pRW);
++    // Unmap the RW mapping at the specified address. mapping, if given, is the RW block
++    // that MapRW returned for it.
++    void UnmapRW(void* pRW, void* mapping = NULL);
+ };
+ 
+ #define ExecutableWriterHolder ExecutableWriterHolderNoLog
+@@ -278,6 +280,15 @@ class ExecutableWriterHolder
+ {
+     T *m_addressRX;
+     T *m_addressRW;
++#ifdef TARGET_SWITCH2
++    // The RW block MapRW used for this writer. On Switch 2 the RW address is kaiHEN
++    // staging at a fixed offset from the RX address, so RW blocks that overlap in RX also
++    // overlap in RW, and an RW address alone does not say which block a writer holds.
++    // Releasing by address could release another writer's block (the fatal "The RW block to
++    // unmap was not found", or bytes published too early or never), so the writer releases
++    // exactly this one.
++    void *m_mapping = nullptr;
++#endif
+ 
+     void Move(ExecutableWriterHolder& other)
+     {
+@@ -285,6 +296,10 @@ class ExecutableWriterHolder
+         m_addressRW = other.m_addressRW;
+         other.m_addressRX = NULL;
+         other.m_addressRW = NULL;
++#ifdef TARGET_SWITCH2
++        m_mapping = other.m_mapping;
++        other.m_mapping = nullptr;
++#endif
+     }
+ 
+     void Unmap()
+@@ -297,7 +312,11 @@ class ExecutableWriterHolder
+ #else
+         if (m_addressRX != m_addressRW)
+         {
++#ifdef TARGET_SWITCH2
++            ExecutableAllocator::Instance()->UnmapRW((void*)m_addressRW, m_mapping);
++#else
+             ExecutableAllocator::Instance()->UnmapRW((void*)m_addressRW);
++#endif
+         }
+ #endif
+     }
+@@ -328,8 +347,12 @@ public:
+ #if defined(HOST_OSX) && defined(HOST_ARM64)
+         m_addressRW = addressRX;
+         PAL_JitWriteProtect(true);
++#else
++#ifdef TARGET_SWITCH2
++        m_addressRW = (T *)ExecutableAllocator::Instance()->MapRW((void*)addressRX, size, cacheMapping, &m_mapping);
+ #else
+         m_addressRW = (T *)ExecutableAllocator::Instance()->MapRW((void*)addressRX, size, cacheMapping);
++#endif
+ #endif
+     }
+ 
+diff --git a/src/coreclr/utilcode/executableallocator.cpp b/src/coreclr/utilcode/executableallocator.cpp
+index d28bc73a4..08fc6f307 100644
+--- a/src/coreclr/utilcode/executableallocator.cpp
++++ b/src/coreclr/utilcode/executableallocator.cpp
+@@ -379,7 +379,7 @@ void ExecutableAllocator::UpdateCachedMapping(BlockRW* pBlock)
+ #endif // ENABLE_CACHED_MAPPINGS
+ }
+ 
+-void* ExecutableAllocator::FindRWBlock(void* baseRX, size_t size, CacheableMapping cacheMapping)
++void* ExecutableAllocator::FindRWBlock(void* baseRX, size_t size, CacheableMapping cacheMapping, BlockRW** ppBlock)
+ {
+     LIMITED_METHOD_CONTRACT;
+ 
+@@ -395,6 +395,9 @@ void* ExecutableAllocator::FindRWBlock(void* baseRX, size_t size, CacheableMappi
+             if (cacheMapping == AddToCache)
+                 UpdateCachedMapping(pBlock);
+ 
++            if (ppBlock != NULL)
++                *ppBlock = pBlock;
++
+             return (BYTE*)pBlock->baseRW + ((size_t)baseRX - (size_t)pBlock->baseRX);
+         }
+     }
+@@ -402,7 +405,7 @@ void* ExecutableAllocator::FindRWBlock(void* baseRX, size_t size, CacheableMappi
+     return NULL;
+ }
+ 
+-bool ExecutableAllocator::AddRWBlock(void* baseRW, void* baseRX, size_t size, CacheableMapping cacheMapping)
++bool ExecutableAllocator::AddRWBlock(void* baseRW, void* baseRX, size_t size, CacheableMapping cacheMapping, BlockRW** ppBlock)
+ {
+     LIMITED_METHOD_CONTRACT;
+ 
+@@ -426,6 +429,9 @@ bool ExecutableAllocator::AddRWBlock(void* baseRW, void* baseRX, size_t size, Ca
+     if (cacheMapping == AddToCache)
+         UpdateCachedMapping(pBlockRW);
+ 
++    if (ppBlock != NULL)
++        *ppBlock = pBlockRW;
++
+     return true;
+ }
+ 
+@@ -886,7 +892,7 @@ void* ExecutableAllocator::ReserveAt(void* baseAddressRX, size_t size)
+ // Map an executable memory block as writeable. If there is already a mapping
+ // covering the specified block, return that mapping instead of creating a new one.
+ // Return starting address of the writeable mapping.
+-void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheMapping)
++void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheMapping, void** pMapping)
+ {
+     LIMITED_METHOD_CONTRACT;
+ 
+@@ -908,7 +914,10 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
+     StopWatch sw(&g_mapTimeSum);
+ #endif
+ 
+-    void* result = FindRWBlock(pRX, size, cacheMapping);
++    if (pMapping != NULL)
++        *pMapping = NULL;
++
++    void* result = FindRWBlock(pRX, size, cacheMapping, (BlockRW**)pMapping);
+     if (result != NULL)
+     {
+         return result;
+@@ -950,7 +959,7 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
+                 g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Failed to create RW mapping for RX memory. This can be caused by insufficient memory or hitting the limit of memory mappings on Linux (vm.map_max_count)."));
+             }
+ 
+-            AddRWBlock(pRW, (BYTE*)pBlock->baseRX + mapOffset, mapSize, cacheMapping);
++            AddRWBlock(pRW, (BYTE*)pBlock->baseRX + mapOffset, mapSize, cacheMapping, (BlockRW**)pMapping);
+ 
+             return (void*)((size_t)pRW + (offset - mapOffset));
+         }
+@@ -971,7 +980,7 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
+ 
+ // Unmap writeable mapping at the specified address. The address must be an address
+ // returned by the MapRW method.
+-void ExecutableAllocator::UnmapRW(void* pRW)
++void ExecutableAllocator::UnmapRW(void* pRW, void* mapping)
+ {
+     LIMITED_METHOD_CONTRACT;
+ 
+@@ -1004,17 +1013,55 @@ void ExecutableAllocator::UnmapRW(void* pRW)
+     // so publishes of the same bytes apply in order.
+     void* sharedBlockRW = NULL;
+     size_t sharedBlockSize = 0;
+-    for (BlockRW* pBlockRW = m_pFirstBlockRW; pBlockRW != NULL; pBlockRW = pBlockRW->next)
++    if (mapping != NULL)
+     {
+-        if (pBlockRW->baseRW <= pRW && (size_t)pRW < ((size_t)pBlockRW->baseRW + pBlockRW->size))
++        // Release exactly the block this writer's MapRW used (ExecutableWriterHolder::m_mapping).
++        // RW blocks that overlap share RW addresses here, so a search by address could find
++        // another writer's block.
++        BlockRW* pPrevBlockRW = NULL;
++        BlockRW* pBlockRW = m_pFirstBlockRW;
++        while (pBlockRW != NULL && pBlockRW != (BlockRW*)mapping)
+         {
+-            sharedBlockRW = pBlockRW->baseRW;
+-            sharedBlockSize = pBlockRW->size;
+-            break;
++            pPrevBlockRW = pBlockRW;
++            pBlockRW = pBlockRW->next;
++        }
++        if (pBlockRW == NULL || pRW < pBlockRW->baseRW || (size_t)pRW >= ((size_t)pBlockRW->baseRW + pBlockRW->size))
++        {
++            g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RW block to unmap was not found"));
++        }
++        sharedBlockRW = pBlockRW->baseRW;
++        sharedBlockSize = pBlockRW->size;
++        pBlockRW->refCount--;
++        if (pBlockRW->refCount == 0)
++        {
++            if (pPrevBlockRW == NULL)
++                m_pFirstBlockRW = pBlockRW->next;
++            else
++                pPrevBlockRW->next = pBlockRW->next;
++            unmapAddress = pBlockRW->baseRW;
++            unmapSize = pBlockRW->size;
++            delete pBlockRW;
++        }
++    }
++    else
++    {
++        for (BlockRW* pBlockRW = m_pFirstBlockRW; pBlockRW != NULL; pBlockRW = pBlockRW->next)
++        {
++            if (pBlockRW->baseRW <= pRW && (size_t)pRW < ((size_t)pBlockRW->baseRW + pBlockRW->size))
++            {
++                sharedBlockRW = pBlockRW->baseRW;
++                sharedBlockSize = pBlockRW->size;
++                break;
++            }
+         }
+     }
+ #endif
+ 
++#ifdef TARGET_SWITCH2
++    if (mapping == NULL)
++#else
++    (void)mapping;
++#endif
+     if (!RemoveRWBlock(pRW, &unmapAddress, &unmapSize))
+     {
+         g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RW block to unmap was not found"));

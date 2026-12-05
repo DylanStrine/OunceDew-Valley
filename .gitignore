@@ -1,0 +1,25 @@
+# Game files, decompiled code, downloads and checkouts: never in the repository
+work/
+dist/
+
+# Game art and art you made: never committed (see README, "Icon and loading screen")
+host/icons/*.jpg
+host/icons/*.png
+host/source-mg/splash_data.h
+
+# Build outputs
+host/build*/
+host/*.nro
+host/*.elf
+host/*.nacp
+host/*.nso
+host/*.npdm
+bin/
+obj/
+
+# Build and console logs
+*.log
+SMAPI-latest.txt
+
+# macOS
+.DS_Store

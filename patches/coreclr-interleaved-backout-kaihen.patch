@@ -1,0 +1,37 @@
+diff --git a/src/coreclr/utilcode/loaderheap.cpp b/src/coreclr/utilcode/loaderheap.cpp
+--- a/src/coreclr/utilcode/loaderheap.cpp
++++ b/src/coreclr/utilcode/loaderheap.cpp
+@@ -740,7 +740,13 @@
+             }
+             else
+             {
++#ifdef TARGET_SWITCH2
++                // Switch 2: the data page is read-only here (see UnlockedBackoutMem).
++                ExecutableWriterHolderNoLog<void> dataWriterHolder((BYTE*)pMem + GetStubCodePageSize(), dwTotalSize);
++                memset(dataWriterHolder.GetRW(), 0xcc, dwTotalSize);
++#else
+                 memset((BYTE*)pMem + GetStubCodePageSize(), 0xcc, dwTotalSize);
++#endif
+             }
+ #endif // DEBUG
+ 
+@@ -1655,7 +1661,19 @@
+         if (IsInterleaved())
+         {
+             // Clear the RW page
++#ifdef TARGET_SWITCH2
++            // Switch 2: the data page of an interleaved stub heap lies inside a kaiHEN code
++            // mapping, which this process cannot write (only the RX view is mapped here, read-only).
++            // Write it through the staging copy and publish it, as precode initialization does.
++            // A direct write faults and ends the process without any message. This runs when an
++            // allocation is backed out, for example the temporary entry points (precodes) of the
++            // thread that lost the race in DynamicMethodTable::AddMethodsToList, when two threads
++            // create DynamicMethods at once and the module's list of free method descs is empty.
++            ExecutableWriterHolderNoLog<void> dataWriterHolder((BYTE*)pMem + GetStubCodePageSize(), dwSize);
++            memset(dataWriterHolder.GetRW(), 0x00, dwSize); // Fill freed region with 0
++#else
+             memset((BYTE*)pMem + GetStubCodePageSize(), 0x00, dwSize); // Fill freed region with 0
++#endif
+         }
+         else
+         {

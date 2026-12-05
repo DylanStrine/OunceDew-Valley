@@ -1,0 +1,997 @@
+diff --git a/src/SMAPI/Constants.cs b/src/SMAPI/Constants.cs
+index 15977de..7516feb 100644
+--- a/src/SMAPI/Constants.cs
++++ b/src/SMAPI/Constants.cs
+@@ -31,7 +31,10 @@ internal static class EarlyConstants
+     ** Accessors
+     *********/
+     /// <summary>The path to the game folder.</summary>
+-    public static string GamePath { get; } = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
++    public static string GamePath { get; } = Path.GetDirectoryName(EarlyConstants.UnixPath(Assembly.GetExecutingAssembly().Location))!;
++
++    /// <summary>Switch 2: the runtime reports app assembly paths as "sdmc:/...", which .NET path code treats as relative; use the rooted spelling.</summary>
++    internal static string UnixPath(string path) => path.StartsWith("sdmc:", StringComparison.Ordinal) ? path.Substring(5) : path;
+ 
+     /// <summary>The absolute path to the folder containing SMAPI's internal files.</summary>
+     public static readonly string InternalFilesPath = Path.Combine(EarlyConstants.GamePath, "smapi-internal");
+@@ -284,14 +287,14 @@ public static class Constants
+         // Normally this would be handled automatically by the search paths, but for some reason there's a specific
+         // case involving unofficial 64-bit Stardew Valley when launched through Steam (for some players only)
+         // where Mono.Cecil can't resolve references to SMAPI.
+-        resolver.Add(AssemblyDefinition.ReadAssembly(typeof(SGame).Assembly.Location));
++        resolver.Add(AssemblyDefinition.ReadAssembly(EarlyConstants.UnixPath(typeof(SGame).Assembly.Location)));
+ 
+         // make sure game assembly names can be resolved
+         // The game assembly can have one of three names depending how the mod was compiled:
+         //   - 'StardewValley': assembly name on Linux/macOS;
+         //   - 'Stardew Valley': assembly name on Windows;
+         //   - 'Netcode': an assembly that was separate on Windows only before Stardew Valley 1.5.5.
+-        resolver.AddWithExplicitNames(AssemblyDefinition.ReadAssembly(typeof(Game1).Assembly.Location), "StardewValley", "Stardew Valley", "Netcode");
++        resolver.AddWithExplicitNames(AssemblyDefinition.ReadAssembly(EarlyConstants.UnixPath(typeof(Game1).Assembly.Location)), "StardewValley", "Stardew Valley", "Netcode");
+     }
+ 
+     /// <summary>Get metadata for mapping assemblies to the current platform.</summary>
+diff --git a/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs b/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs
+index 37d9327..b13b737 100644
+--- a/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs
++++ b/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs
+@@ -317,6 +317,19 @@ internal abstract class BaseContentManager : LocalizedContentManager, IContentMa
+ 
+     /// <summary>Load an asset file directly from the underlying content manager.</summary>
+     /// <typeparam name="T">The type of asset to load.</typeparam>
++    /// <summary>Switch 2: read the whole file up front, so the time spent reading the SD card can be told apart from decoding (see <see cref="SwitchAssetTiming"/>).</summary>
++    /// <param name="assetName">The asset name.</param>
++    protected override Stream OpenStream(string assetName)
++    {
++        long start = System.Diagnostics.Stopwatch.GetTimestamp();
++        using Stream file = base.OpenStream(assetName);
++        MemoryStream memory = file.CanSeek ? new MemoryStream((int)file.Length) : new MemoryStream();
++        file.CopyTo(memory);
++        memory.Position = 0;
++        SwitchAssetTiming.AddRead(System.Diagnostics.Stopwatch.GetTimestamp() - start, memory.Length);
++        return memory;
++    }
++
+     /// <param name="assetName">The normalized asset key.</param>
+     /// <param name="useCache">Whether to read/write the loaded asset to the asset cache.</param>
+     protected virtual T RawLoad<T>(IAssetName assetName, bool useCache)
+diff --git a/src/SMAPI/Framework/ContentManagers/GameContentManager.cs b/src/SMAPI/Framework/ContentManagers/GameContentManager.cs
+index 281d991..e120ef7 100644
+--- a/src/SMAPI/Framework/ContentManagers/GameContentManager.cs
++++ b/src/SMAPI/Framework/ContentManagers/GameContentManager.cs
+@@ -104,6 +104,9 @@ internal class GameContentManager : BaseContentManager
+         if (useCache && this.IsLoaded(assetName))
+             return this.RawLoad<T>(assetName, useCache: true);
+ 
++        var switchTiming = SwitchAssetTiming.Begin();
++        try
++        {
+         // get managed asset
+         if (this.Coordinator.TryParseManagedAssetKey(assetName.Name, out string? contentManagerId, out IAssetName? relativePath))
+         {
+@@ -140,6 +143,11 @@ internal class GameContentManager : BaseContentManager
+         // raise event & return data
+         this.OnAssetLoaded(this, assetName);
+         return data;
++        }
++        finally
++        {
++            SwitchAssetTiming.End(assetName.Name, switchTiming);
++        }
+     }
+ 
+     /// <inheritdoc />
+@@ -180,8 +188,9 @@ internal class GameContentManager : BaseContentManager
+         Context.HeuristicModsRunningCode.Push(loader.Mod);
+         try
+         {
++            long switchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+             data = (T)loader.GetData(info);
+-            this.Monitor.Log($"{mod.DisplayName} loaded asset '{info.Name}'{this.GetOnBehalfOfLabel(loader.OnBehalfOf)}.");
++            this.Monitor.Log($"{mod.DisplayName} loaded asset '{info.Name}'{this.GetOnBehalfOfLabel(loader.OnBehalfOf)} ({SwitchAssetTiming.Ms(System.Diagnostics.Stopwatch.GetTimestamp() - switchStart):0} ms).");
+         }
+         catch (Exception ex)
+         {
+@@ -237,8 +246,9 @@ internal class GameContentManager : BaseContentManager
+             Context.HeuristicModsRunningCode.Push(editor.Mod);
+             try
+             {
++                long switchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                 editor.ApplyEdit(asset);
+-                this.Monitor.Log($"{mod.DisplayName} edited {info.Name}{this.GetOnBehalfOfLabel(editor.OnBehalfOf)}.");
++                this.Monitor.Log($"{mod.DisplayName} edited {info.Name}{this.GetOnBehalfOfLabel(editor.OnBehalfOf)} ({SwitchAssetTiming.Ms(System.Diagnostics.Stopwatch.GetTimestamp() - switchStart):0} ms).");
+             }
+             catch (Exception ex)
+             {
+diff --git a/src/SMAPI/Framework/ContentManagers/ModContentManager.cs b/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
+index f11ce96..45e4ca2 100644
+--- a/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
++++ b/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
+@@ -6,6 +6,7 @@ using System.Globalization;
+ using System.IO;
+ using System.Linq;
+ using System.Runtime.CompilerServices;
++using System.Threading;
+ using BmFont;
+ using Microsoft.Xna.Framework;
+ using Microsoft.Xna.Framework.Content;
+@@ -98,6 +99,7 @@ internal sealed class ModContentManager : BaseContentManager
+         // get local asset
+         assetName = this.ResolveAssetName(assetName);
+         T asset;
++        var switchTiming = SwitchAssetTiming.Begin();
+         try
+         {
+             // get file
+@@ -124,6 +126,10 @@ internal sealed class ModContentManager : BaseContentManager
+             this.ThrowLoadError(assetName, ContentLoadErrorType.Other, "an unexpected error occurred.", ex);
+             return default;
+         }
++        finally
++        {
++            SwitchAssetTiming.End($"(mod file) {assetName.Name}", switchTiming);
++        }
+ 
+         // track & return asset
+         this.TrackAsset(assetName, asset, useCache: false);
+@@ -175,7 +181,9 @@ internal sealed class ModContentManager : BaseContentManager
+     {
+         this.AssertValidType<T>(assetName, file, typeof(XmlSource));
+ 
++        long readStart = Stopwatch.GetTimestamp();
+         string source = File.ReadAllText(file.FullName);
++        SwitchAssetTiming.AddRead(Stopwatch.GetTimestamp() - readStart, source.Length);
+         return (T)(object)new XmlSource(source);
+     }
+ 
+@@ -185,8 +193,24 @@ internal sealed class ModContentManager : BaseContentManager
+     /// <param name="file">The file to load.</param>
+     private T LoadDataFile<T>(IAssetName assetName, FileInfo file)
+     {
+-        if (!this.JsonHelper.ReadJsonFileIfExists(file.FullName, out T? asset))
+-            this.ThrowLoadError(assetName, ContentLoadErrorType.InvalidData, "the JSON file is invalid."); // should never happen since we check for file existence before calling this method
++        // Switch 2: read the file (timed as SD reading), then parse the text, as JsonHelper.ReadJsonFileIfExists does.
++        long readStart = Stopwatch.GetTimestamp();
++        string json = File.ReadAllText(file.FullName);
++        SwitchAssetTiming.AddRead(Stopwatch.GetTimestamp() - readStart, json.Length);
++        T? asset;
++        try
++        {
++            asset = this.JsonHelper.Deserialize<T>(json);
++        }
++        catch (Exception ex)
++        {
++            string error = $"Can't parse JSON file at {file.FullName}.";
++            if (ex is Newtonsoft.Json.JsonReaderException)
++                error += " This doesn't seem to be valid JSON.";
++            throw new Newtonsoft.Json.JsonReaderException($"{error}\nTechnical details: {ex.Message}");
++        }
++        if (asset is null)
++            this.ThrowLoadError(assetName, ContentLoadErrorType.InvalidData, "the JSON file is invalid.");
+ 
+         return asset;
+     }
+@@ -212,6 +236,14 @@ internal sealed class ModContentManager : BaseContentManager
+         }
+     }
+ 
++    /// <summary>MonoGame's internal StbImageSharp.ImageResult (Switch 2 image decoding).</summary>
++    private static readonly Type StbImageResult = typeof(Texture2D).Assembly.GetType("StbImageSharp.ImageResult", throwOnError: true)!;
++    private static readonly System.Reflection.MethodInfo StbFromMemory = ModContentManager.StbImageResult.GetMethod("FromMemory", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
++    private static readonly object StbRgba = Enum.ToObject(ModContentManager.StbFromMemory.GetParameters()[1].ParameterType, 4); // ColorComponents.RedGreenBlueAlpha
++    private static readonly System.Reflection.PropertyInfo StbWidth = ModContentManager.StbImageResult.GetProperty("Width")!;
++    private static readonly System.Reflection.PropertyInfo StbHeight = ModContentManager.StbImageResult.GetProperty("Height")!;
++    private static readonly System.Reflection.PropertyInfo StbData = ModContentManager.StbImageResult.GetProperty("Data")!;
++
+     /// <summary>Load the raw image data from a file on disk.</summary>
+     /// <param name="file">The file whose data to load.</param>
+     /// <param name="forRawData">Whether the data is being loaded for an <see cref="IRawTextureData"/> (true) or <see cref="Texture2D"/> (false) instance.</param>
+@@ -220,35 +252,58 @@ internal sealed class ModContentManager : BaseContentManager
+     [SuppressMessage("Style", "IDE0060:Remove unused parameter", Justification = "The 'forRawData' parameter is only added for mods which may intercept this method.")]
+     private IRawTextureData LoadRawImageData(FileInfo file, bool forRawData)
+     {
+-        // load raw data
+-        int width;
+-        int height;
+-        SKPMColor[] rawPixels;
++        // Switch 2: there's no native SkiaSharp on the console, so decode with the managed
++        // StbImageSharp copy inside the game's MonoGame.Framework, and premultiply alpha as
++        // SkiaSharp's SKPMColor.PreMultiply does.
++        long decodeStart = Stopwatch.GetTimestamp();
++        byte[] fileBytes = File.ReadAllBytes(file.FullName);
++        SwitchAssetTiming.AddRead(Stopwatch.GetTimestamp() - decodeStart, fileBytes.Length);
++
++        // native decoder in the host first (much faster); the managed one below if it can't
++        Color[]? nativePixels = SwitchPngDecoder.TryDecode(fileBytes, file.FullName, out int nativeWidth, out int nativeHeight);
++        if (nativePixels != null)
++            return this.FinishRawImageData(file, decodeStart, nativeWidth, nativeHeight, nativePixels);
++
++        object image = ModContentManager.StbFromMemory.Invoke(null, new object[] { fileBytes, ModContentManager.StbRgba })
++            ?? throw new InvalidDataException($"Failed to load {file.FullName}. This doesn't seem to be a valid PNG image.");
++        int width = (int)ModContentManager.StbWidth.GetValue(image)!;
++        int height = (int)ModContentManager.StbHeight.GetValue(image)!;
++        byte[] rgba = (byte[])ModContentManager.StbData.GetValue(image)!;
++
++        var pixels = GC.AllocateUninitializedArray<Color>(width * height);
++        for (int i = 0, b = 0; i < pixels.Length; i++, b += 4)
+         {
+-            using FileStream stream = File.OpenRead(file.FullName);
+-            using SKBitmap bitmap = SKBitmap.Decode(stream);
+-
+-            if (bitmap is null)
+-                throw new InvalidDataException($"Failed to load {file.FullName}. This doesn't seem to be a valid PNG image.");
+-
+-            rawPixels = SKPMColor.PreMultiply(bitmap.Pixels);
+-            width = bitmap.Width;
+-            height = bitmap.Height;
++            int alpha = rgba[b + 3];
++            pixels[i] = alpha switch
++            {
++                0 => Color.Transparent,
++                255 => new Color(rgba[b], rgba[b + 1], rgba[b + 2], (byte)255),
++                _ => new Color(
++                    r: (byte)((rgba[b] * alpha + 127) / 255),
++                    g: (byte)((rgba[b + 1] * alpha + 127) / 255),
++                    b: (byte)((rgba[b + 2] * alpha + 127) / 255),
++                    alpha: (byte)alpha
++                )
++            };
+         }
+ 
+-        // convert to XNA pixel format
+-        var pixels = GC.AllocateUninitializedArray<Color>(rawPixels.Length);
+-        for (int i = 0; i < pixels.Length; i++)
+-        {
+-            SKPMColor pixel = rawPixels[i];
+-            pixels[i] = pixel.Alpha == 0
+-                ? Color.Transparent
+-                : new Color(r: pixel.Red, g: pixel.Green, b: pixel.Blue, alpha: pixel.Alpha);
+-        }
++        return this.FinishRawImageData(file, decodeStart, width, height, pixels);
++    }
++
++    /// <summary>Count a decoded image for the log and wrap its pixels.</summary>
++    private IRawTextureData FinishRawImageData(FileInfo file, long decodeStart, int width, int height, Color[] pixels)
++    {
++        long decodeTicks = Interlocked.Add(ref ModContentManager.ImageDecodeTicks, Stopwatch.GetTimestamp() - decodeStart);
++        int decoded = Interlocked.Increment(ref ModContentManager.ImagesDecoded);
++        if (decoded % 25 == 0)
++            Console.Error.WriteLine($"SMAPI images: {decoded} decoded in {decodeTicks * 1000 / Stopwatch.Frequency} ms total, {SwitchPngDecoder.NativeCount} native, {SwitchPngDecoder.FallbackCount} fell back (last: {file.Name}, {width}x{height})");
+ 
+         return new RawTextureData(width, height, pixels);
+     }
+ 
++    private static long ImageDecodeTicks;
++    private static int ImagesDecoded;
++
+     /// <summary>Load an unpacked image file (<c>.tbin</c> or <c>.tmx</c>).</summary>
+     /// <typeparam name="T">The type of asset to load.</typeparam>
+     /// <param name="assetName">The asset name relative to the loader root directory.</param>
+@@ -257,8 +312,7 @@ internal sealed class ModContentManager : BaseContentManager
+     {
+         this.AssertValidType<T>(assetName, file, typeof(Map));
+ 
+-        FormatManager formatManager = FormatManager.Instance;
+-        Map map = formatManager.LoadMap(file.FullName);
++        Map map = SwitchMapCache.Load(file, this.FullRootDirectory, $"{this.ModName}:{assetName.Name}", this.Monitor);
+         map.assetPath = assetName.Name;
+         this.FixTilesheetPaths(map, relativeMapPath: assetName.Name, fixEagerPathPrefixes: false);
+         return (T)(object)map;
+diff --git a/src/SMAPI/Framework/ContentManagers/SwitchMapCache.cs b/src/SMAPI/Framework/ContentManagers/SwitchMapCache.cs
+new file mode 100644
+index 0000000..4e776df
+--- /dev/null
++++ b/src/SMAPI/Framework/ContentManagers/SwitchMapCache.cs
+@@ -0,0 +1,189 @@
++using System;
++using System.Collections.Concurrent;
++using System.Diagnostics;
++using System.IO;
++using xTile;
++using xTile.Format;
++
++namespace StardewModdingAPI.Framework.ContentManagers;
++
++/// <summary>Switch 2: a cache of mods' .tmx maps converted to the binary .tbin format (the format of the game's own maps), on the SD card.</summary>
++/// <remarks>
++/// Parsing a .tmx map (XML) took 0.4-1.2 s per map on the console for the large SVE and Ridgeside
++/// maps; reading a .tbin is much cheaper. The mod's files are never changed: the converted copy goes
++/// to /switch/stardew/cache/maps, named by a hash of the map file's bytes, the mod's manifest.json
++/// bytes (so a mod update starts over) and the asset's path. A changed file gets a new name and the
++/// old copy is simply no longer used. no_map_cache.txt in the game folder turns the cache off.
++/// </remarks>
++internal static class SwitchMapCache
++{
++    /// <summary>Bump when the way maps are stored or keyed changes.</summary>
++    private const string FormatVersion = "1";
++
++    private static readonly string CacheDir = Path.Combine(EarlyConstants.GamePath, "cache", "maps");
++    private static readonly bool Enabled = !File.Exists(Path.Combine(EarlyConstants.GamePath, "no_map_cache.txt"));
++    private static readonly ConcurrentDictionary<string, ulong> ManifestHashes = new(StringComparer.OrdinalIgnoreCase);
++
++    public static int Hits, Conversions, Skipped;
++    public static double HitMs, ConvertMs;
++
++    /// <summary>Load a mod map file, through the cache for .tmx files.</summary>
++    /// <param name="file">The map file.</param>
++    /// <param name="modRoot">The mod or content pack folder (with its manifest.json).</param>
++    /// <param name="assetName">The asset name, for the cache key and log.</param>
++    /// <param name="monitor">For trace messages.</param>
++    public static Map Load(FileInfo file, string modRoot, string assetName, IMonitor monitor)
++    {
++        if (!SwitchMapCache.Enabled || !file.Extension.Equals(".tmx", StringComparison.OrdinalIgnoreCase))
++            return FormatManager.Instance.LoadMap(file.FullName);
++
++        long start = Stopwatch.GetTimestamp();
++        byte[] bytes = File.ReadAllBytes(file.FullName);
++        SwitchAssetTiming.AddRead(Stopwatch.GetTimestamp() - start, bytes.Length);
++
++        ulong key = SwitchMapCache.Fnv(bytes, 14695981039346656037UL);
++        key = SwitchMapCache.Fnv(System.Text.Encoding.UTF8.GetBytes(SwitchMapCache.FormatVersion + "|" + assetName + "|" + Constants.ApiVersion), key);
++        key ^= SwitchMapCache.ManifestHashes.GetOrAdd(modRoot, root =>
++        {
++            string manifest = Path.Combine(root, "manifest.json");
++            return File.Exists(manifest) ? SwitchMapCache.Fnv(File.ReadAllBytes(manifest), 1099511628211UL) : 0;
++        });
++        string cachePath = Path.Combine(SwitchMapCache.CacheDir, $"{key:x16}.tbin");
++
++        // cached copy
++        if (File.Exists(cachePath))
++        {
++            try
++            {
++                long readStart = Stopwatch.GetTimestamp();
++                byte[] cached = File.ReadAllBytes(cachePath);
++                SwitchAssetTiming.AddRead(Stopwatch.GetTimestamp() - readStart, cached.Length);
++                Map map = FormatManager.Instance.BinaryFormat.Load(new MemoryStream(cached, writable: false));
++                double ms = SwitchAssetTiming.Ms(Stopwatch.GetTimestamp() - start);
++                SwitchMapCache.Hits++;
++                SwitchMapCache.HitMs += ms;
++                monitor.Log($"map cache: {assetName} from {Path.GetFileName(cachePath)} ({ms:0} ms).");
++                return map;
++            }
++            catch (Exception ex)
++            {
++                monitor.Log($"map cache: couldn't read {cachePath} for {assetName}, converting again: {ex.Message}");
++                try { File.Delete(cachePath); } catch { /* ignore */ }
++            }
++        }
++
++        // parse the .tmx, then save the binary copy
++        // (by path, as before: a .tmx can refer to tileset files next to it)
++        Map parsed = FormatManager.Instance.LoadMap(file.FullName);
++        double parseMs = SwitchAssetTiming.Ms(Stopwatch.GetTimestamp() - start);
++        try
++        {
++            CompatibilityReport report = FormatManager.Instance.BinaryFormat.DetermineCompatibility(parsed);
++            if (report.CompatibilityLevel != CompatibilityLevel.Full)
++            {
++                SwitchMapCache.Skipped++;
++                monitor.Log($"map cache: {assetName} can't be stored as .tbin; loading it from .tmx each time.");
++                return parsed;
++            }
++
++            Directory.CreateDirectory(SwitchMapCache.CacheDir);
++            using MemoryStream stored = new();
++            FormatManager.Instance.BinaryFormat.Store(parsed, stored);
++
++            // check the copy reads back as the same map before keeping it
++            Map check = FormatManager.Instance.BinaryFormat.Load(new MemoryStream(stored.ToArray(), writable: false));
++            string? difference = SwitchMapCache.Compare(parsed, check);
++            if (difference != null)
++            {
++                SwitchMapCache.Skipped++;
++                monitor.Log($"map cache: {assetName} doesn't survive the .tbin round trip ({difference}); loading it from .tmx each time.");
++                return parsed;
++            }
++
++            string temp = cachePath + ".tmp";
++            File.WriteAllBytes(temp, stored.ToArray());
++            File.Move(temp, cachePath, overwrite: true);
++            SwitchMapCache.Conversions++;
++            double ms = SwitchAssetTiming.Ms(Stopwatch.GetTimestamp() - start);
++            SwitchMapCache.ConvertMs += ms;
++            monitor.Log($"map cache: converted {assetName} ({bytes.Length / 1024} KiB .tmx -> {stored.Length / 1024} KiB .tbin; parse {parseMs:0} ms, all {ms:0} ms).");
++        }
++        catch (Exception ex)
++        {
++            SwitchMapCache.Skipped++;
++            monitor.Log($"map cache: couldn't store {assetName}: {ex.Message}");
++        }
++        return parsed;
++    }
++
++    /// <summary>The first difference between two maps, or null if they match (everything the game reads: ids, properties, tilesheets, layers, every tile and animation frame).</summary>
++    /// <remarks>Checked against the 290 .tmx maps of SVE and Ridgeside Village on a Mac: all matched except one, where the .tbin round trip added ".png" to a tilesheet's image source.</remarks>
++    private static string? Compare(Map a, Map b)
++    {
++        static string Props(xTile.ObjectModel.IPropertyCollection p)
++        {
++            var parts = new System.Collections.Generic.List<string>();
++            foreach (var pair in p)
++                parts.Add($"{pair.Key}={pair.Value.Type.Name}:{pair.Value}");
++            parts.Sort(StringComparer.Ordinal);
++            return string.Join(";", parts);
++        }
++
++        if (a.Id != b.Id || a.Description != b.Description)
++            return "map id or description";
++        if (Props(a.Properties) != Props(b.Properties))
++            return "map properties";
++        if (a.TileSheets.Count != b.TileSheets.Count)
++            return "tilesheet count";
++        for (int i = 0; i < a.TileSheets.Count; i++)
++        {
++            var x = a.TileSheets[i];
++            var y = b.TileSheets[i];
++            if (x.Id != y.Id || x.ImageSource != y.ImageSource || x.SheetSize != y.SheetSize || x.TileSize != y.TileSize || x.Margin != y.Margin || x.Spacing != y.Spacing || x.Description != y.Description || Props(x.Properties) != Props(y.Properties))
++                return $"tilesheet {x.Id} ('{x.ImageSource}' / '{y.ImageSource}')";
++        }
++        if (a.Layers.Count != b.Layers.Count)
++            return "layer count";
++        for (int i = 0; i < a.Layers.Count; i++)
++        {
++            xTile.Layers.Layer x = a.Layers[i], y = b.Layers[i];
++            if (x.Id != y.Id || x.LayerSize != y.LayerSize || x.TileSize != y.TileSize || x.Visible != y.Visible || x.Description != y.Description || Props(x.Properties) != Props(y.Properties))
++                return $"layer {x.Id}";
++            for (int tx = 0; tx < x.LayerWidth; tx++)
++            {
++                for (int ty = 0; ty < x.LayerHeight; ty++)
++                {
++                    xTile.Tiles.Tile? p = x.Tiles[tx, ty], q = y.Tiles[tx, ty];
++                    if ((p == null) != (q == null))
++                        return $"tile {x.Id} {tx},{ty}";
++                    if (p == null || q == null)
++                        continue;
++                    if (p.GetType() != q.GetType() || p.TileIndex != q.TileIndex || p.TileSheet.Id != q.TileSheet.Id || p.BlendMode != q.BlendMode || Props(p.Properties) != Props(q.Properties))
++                        return $"tile {x.Id} {tx},{ty}";
++                    if (p is xTile.Tiles.AnimatedTile pa && q is xTile.Tiles.AnimatedTile qa)
++                    {
++                        if (pa.FrameInterval != qa.FrameInterval || pa.TileFrames.Length != qa.TileFrames.Length)
++                            return $"animation {x.Id} {tx},{ty}";
++                        for (int k = 0; k < pa.TileFrames.Length; k++)
++                        {
++                            if (pa.TileFrames[k].TileIndex != qa.TileFrames[k].TileIndex || pa.TileFrames[k].TileSheet.Id != qa.TileFrames[k].TileSheet.Id || Props(pa.TileFrames[k].Properties) != Props(qa.TileFrames[k].Properties))
++                                return $"animation frame {x.Id} {tx},{ty}";
++                        }
++                    }
++                }
++            }
++        }
++        return null;
++    }
++
++    /// <summary>FNV-1a, 64-bit.</summary>
++    private static ulong Fnv(byte[] data, ulong hash)
++    {
++        foreach (byte b in data)
++        {
++            hash ^= b;
++            hash *= 1099511628211UL;
++        }
++        return hash;
++    }
++}
+diff --git a/src/SMAPI/Framework/ContentManagers/SwitchPngDecoder.cs b/src/SMAPI/Framework/ContentManagers/SwitchPngDecoder.cs
+new file mode 100644
+index 0000000..c66b78a
+--- /dev/null
++++ b/src/SMAPI/Framework/ContentManagers/SwitchPngDecoder.cs
+@@ -0,0 +1,86 @@
++using System;
++using System.IO;
++using System.Runtime.InteropServices;
++using Microsoft.Xna.Framework;
++
++namespace StardewModdingAPI.Framework.ContentManagers;
++
++/// <summary>Switch 2: decodes PNG files with the host's native stb_image (png_info/png_decode in "Switch2Host"), which is much faster than the managed StbImageSharp. Returns null when it can't, so the caller falls back to the managed decoder; managed_png.txt in the game folder turns it off.</summary>
++internal static class SwitchPngDecoder
++{
++    /// <summary>Whether to try the native decoder (off after the host turns out not to have it).</summary>
++    private static bool Enabled = !File.Exists(Path.Combine(EarlyConstants.GamePath, "managed_png.txt"));
++
++    /// <summary>How many images the native decoder did, and how many fell back to the managed one.</summary>
++    public static int NativeCount;
++    public static int FallbackCount;
++
++    [DllImport("Switch2Host", EntryPoint = "png_info")]
++    private static extern int PngInfo(byte[] data, int length, out int width, out int height);
++
++    [DllImport("Switch2Host", EntryPoint = "png_decode")]
++    private static extern int PngDecode(byte[] data, int length, [Out] Color[] pixels, long pixelsLength);
++
++    [DllImport("Switch2Host", EntryPoint = "png_error")]
++    private static extern IntPtr PngError();
++
++    /// <summary>Decode a PNG to premultiplied pixels, or return null if the native decoder isn't available or can't read it.</summary>
++    /// <param name="data">The PNG file's bytes.</param>
++    /// <param name="path">The file path, for the log.</param>
++    /// <param name="width">The image width.</param>
++    /// <param name="height">The image height.</param>
++    public static Color[]? TryDecode(byte[] data, string path, out int width, out int height)
++    {
++        width = height = 0;
++        if (!SwitchPngDecoder.Enabled)
++            return null;
++
++        try
++        {
++            // an older host answers unknown entry points with -1
++            int info = SwitchPngDecoder.PngInfo(data, data.Length, out width, out height);
++            if (info != 1)
++            {
++                if (info != 0)
++                {
++                    SwitchPngDecoder.Enabled = false;
++                    Console.Error.WriteLine($"SMAPI images: the host has no native PNG decoder (png_info returned {info}); using the managed one.");
++                }
++                else
++                    SwitchPngDecoder.Fail(path);
++                return null;
++            }
++
++            if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue / 4)
++            {
++                SwitchPngDecoder.Fail(path);
++                return null;
++            }
++
++            Color[] pixels = GC.AllocateUninitializedArray<Color>(width * height);
++            if (SwitchPngDecoder.PngDecode(data, data.Length, pixels, (long)pixels.Length * 4) != 1)
++            {
++                SwitchPngDecoder.Fail(path);
++                return null;
++            }
++
++            System.Threading.Interlocked.Increment(ref SwitchPngDecoder.NativeCount);
++            return pixels;
++        }
++        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
++        {
++            SwitchPngDecoder.Enabled = false;
++            Console.Error.WriteLine($"SMAPI images: no native PNG decoder ({ex.GetType().Name}); using the managed one.");
++            return null;
++        }
++    }
++
++    private static void Fail(string path)
++    {
++        System.Threading.Interlocked.Increment(ref SwitchPngDecoder.FallbackCount);
++        string reason;
++        try { reason = Marshal.PtrToStringUTF8(SwitchPngDecoder.PngError()) ?? "unknown"; }
++        catch { reason = "unknown"; }
++        Console.Error.WriteLine($"SMAPI images: native decode of {path} failed ({reason}); using the managed decoder for it.");
++    }
++}
+diff --git a/src/SMAPI/Framework/ContentPack.cs b/src/SMAPI/Framework/ContentPack.cs
+index a1fbf83..f4c4d5c 100644
+--- a/src/SMAPI/Framework/ContentPack.cs
++++ b/src/SMAPI/Framework/ContentPack.cs
+@@ -64,9 +64,30 @@ internal class ContentPack : IContentPack
+     {
+         path = PathUtilities.NormalizePath(path);
+ 
++        // Switch 2: each check was a file-system query on the SD card (slow here), and Content
++        // Patcher repeats them for every patch it re-checks (on each warp, for example). Content
++        // pack files don't change while the game runs, so remember the answers (a file this API
++        // writes is noted in WriteJsonFile).
++        if (SwitchFileChecks.Enabled)
++        {
++            if (this.FileExistsCache.TryGetValue(path, out bool cached))
++            {
++                System.Threading.Interlocked.Increment(ref SwitchFileChecks.Cached);
++                return cached;
++            }
++            long start = System.Diagnostics.Stopwatch.GetTimestamp();
++            bool exists = this.GetFile(path).Exists;
++            SwitchFileChecks.AddQuery(System.Diagnostics.Stopwatch.GetTimestamp() - start);
++            this.FileExistsCache[path] = exists;
++            return exists;
++        }
++
+         return this.GetFile(path).Exists;
+     }
+ 
++    /// <summary>Switch 2: whether each file asked about with <see cref="HasFile"/> exists, by normalized path.</summary>
++    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> FileExistsCache = new(StringComparer.OrdinalIgnoreCase);
++
+     /// <inheritdoc />
+     public TModel? ReadJsonFile<TModel>(string path) where TModel : class
+     {
+@@ -87,6 +108,7 @@ internal class ContentPack : IContentPack
+         bool didExist = file.Exists;
+ 
+         this.JsonHelper.WriteJsonFile(file.FullName, data);
++        this.FileExistsCache[path] = true;
+ 
+         if (!didExist)
+         {
+diff --git a/src/SMAPI/Framework/Events/ManagedEvent.cs b/src/SMAPI/Framework/Events/ManagedEvent.cs
+index c293bb5..d27b354 100644
+--- a/src/SMAPI/Framework/Events/ManagedEvent.cs
++++ b/src/SMAPI/Framework/Events/ManagedEvent.cs
+@@ -105,6 +105,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+         foreach (ManagedEventHandler<TEventArgs> handler in this.GetHandlers())
+         {
+             Context.HeuristicModsRunningCode.Push(handler.SourceMod);
++            var switchTimer = SwitchHandlerTiming.Start();
+ 
+             try
+             {
+@@ -117,6 +118,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+             finally
+             {
+                 Context.HeuristicModsRunningCode.TryPop(out _);
++                SwitchHandlerTiming.Stop(switchTimer, handler.SourceMod, this.EventName);
+             }
+         }
+     }
+@@ -134,6 +136,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+         {
+             Context.HeuristicModsRunningCode.Push(handler.SourceMod);
+ 
++            var switchTimer = SwitchHandlerTiming.Start();
+             try
+             {
+                 invoke(handler.SourceMod, args => handler.Handler(null, args));
+@@ -145,6 +148,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+             finally
+             {
+                 Context.HeuristicModsRunningCode.TryPop(out _);
++                SwitchHandlerTiming.Stop(switchTimer, handler.SourceMod, this.EventName);
+             }
+         }
+     }
+diff --git a/src/SMAPI/Framework/Events/SwitchHandlerTiming.cs b/src/SMAPI/Framework/Events/SwitchHandlerTiming.cs
+new file mode 100644
+index 0000000..4310e35
+--- /dev/null
++++ b/src/SMAPI/Framework/Events/SwitchHandlerTiming.cs
+@@ -0,0 +1,28 @@
++using System;
++using System.Diagnostics;
++
++namespace StardewModdingAPI.Framework.Events;
++
++/// <summary>Switch 2: logs mod event handlers that take 100 ms or more, with how much of that was compiling (JIT), garbage collection and asset loading (SD reads vs the rest).</summary>
++internal static class SwitchHandlerTiming
++{
++    private const double ThresholdMs = 100;
++
++    public static (long start, TimeSpan jit, long readTicks, int gc0) Start()
++    {
++        return (Stopwatch.GetTimestamp(), System.Runtime.JitInfo.GetCompilationTime(currentThread: true), SwitchAssetTiming.ReadTicks, GC.CollectionCount(0) + GC.CollectionCount(1) * 1000 + GC.CollectionCount(2) * 1000000);
++    }
++
++    public static void Stop((long start, TimeSpan jit, long readTicks, int gc0) timer, IModMetadata mod, string eventName)
++    {
++        double ms = SwitchAssetTiming.Ms(Stopwatch.GetTimestamp() - timer.start);
++        SwitchFrameTiming.AddHandler($"{mod.DisplayName} {eventName}", ms);
++        if (ms < SwitchHandlerTiming.ThresholdMs)
++            return;
++        double jitMs = (System.Runtime.JitInfo.GetCompilationTime(currentThread: true) - timer.jit).TotalMilliseconds;
++        double readMs = SwitchAssetTiming.Ms(SwitchAssetTiming.ReadTicks - timer.readTicks);
++        int gcNow = GC.CollectionCount(0) + GC.CollectionCount(1) * 1000 + GC.CollectionCount(2) * 1000000;
++        int gcs = gcNow - timer.gc0;
++        mod.LogAsMod($"[timing] {eventName} handler took {ms:0} ms: JIT {jitMs:0} ms, SD reads {readMs:0} ms, GCs {gcs / 1000000}/{gcs / 1000 % 1000}/{gcs % 1000} (gen2/gen1/gen0).", LogLevel.Trace);
++    }
++}
+diff --git a/src/SMAPI/Framework/SCore.cs b/src/SMAPI/Framework/SCore.cs
+index d3de474..d49348b 100644
+--- a/src/SMAPI/Framework/SCore.cs
++++ b/src/SMAPI/Framework/SCore.cs
+@@ -182,6 +182,7 @@ internal class SCore : IDisposable
+     public SCore(string modsPath, bool writeToConsole, bool? developerMode)
+     {
+         SCore.Instance = this;
++        string constructorStarted = SwitchBootTiming.Stamp();
+ 
+         // init paths
+         this.VerifyPath(modsPath);
+@@ -214,6 +215,8 @@ internal class SCore : IDisposable
+ 
+         // log SMAPI/OS info
+         this.LogManager.LogIntro(modsPath, this.Settings.GetCustomSettings());
++        this.Monitor.Log($"[{constructorStarted}] SMAPI constructor started");
++        SwitchBootTiming.Mark(this.Monitor, "settings and log ready");
+ 
+         // validate platform
+ #if SMAPI_FOR_WINDOWS
+@@ -263,6 +266,7 @@ internal class SCore : IDisposable
+             Task.Run(this.LogContentIntegrityIssues);
+ 
+             // override game
++            SwitchBootTiming.Mark(this.Monitor, "handlers set up; creating the game");
+             this.Multiplayer = new SMultiplayer(this.Monitor, this.EventManager, this.Toolkit.JsonHelper, this.ModRegistry, this.OnModMessageReceived, this.Settings.LogNetworkTraffic);
+             SGame.CreateContentManagerImpl = this.CreateContentManager; // must be static since the game accesses it before the SGame constructor is called
+             this.Game = new SGameRunner(
+@@ -288,10 +292,14 @@ internal class SCore : IDisposable
+                 onGameExiting: this.OnGameExiting
+             );
+             GameRunner.instance = this.Game;
++            SwitchBootTiming.Mark(this.Monitor, "game created");
+ 
+             // fix Harmony for mods
+             if (this.Settings.FixHarmony)
++            {
+                 MiniMonoModHotfix.Apply();
++                SwitchBootTiming.Mark(this.Monitor, "Harmony hotfix applied");
++            }
+ 
+             // set window titles
+             this.UpdateWindowTitles();
+@@ -311,6 +319,7 @@ internal class SCore : IDisposable
+         this.UpdateWindowTitles();
+ 
+         // start game
++        SwitchBootTiming.Mark(this.Monitor, "starting the game loop");
+         this.Monitor.Log("Waiting for game to launch...", LogLevel.Debug);
+         try
+         {
+@@ -416,6 +425,8 @@ internal class SCore : IDisposable
+             return;
+         }
+ 
++        SwitchBootTiming.Mark(this.Monitor, "game initialized its content managers; preparing mods");
++
+         // init TMX support
+         xTile.Format.FormatManager.Instance.RegisterMapFormat(new TMXTile.TMXFormat(Game1.tileSize / Game1.pixelZoom, Game1.tileSize / Game1.pixelZoom, Game1.pixelZoom, Game1.pixelZoom));
+ 
+@@ -446,6 +457,7 @@ internal class SCore : IDisposable
+ 
+         // load mods
+         {
++            SwitchBootTiming.Mark(this.Monitor, "mod database and blacklist read");
+             this.Monitor.Log("Loading mod metadata...", LogLevel.Debug);
+             ModResolver resolver = new();
+ 
+@@ -466,6 +478,8 @@ internal class SCore : IDisposable
+             // load manifests
+             IModMetadata[] mods = resolver.ReadManifests(toolkit, this.ModsPath, modBlacklist, modDatabase, useCaseInsensitiveFilePaths: this.Settings.UseCaseInsensitivePaths).ToArray();
+ 
++            SwitchBootTiming.Mark(this.Monitor, $"{mods.Length} manifests read");
++
+             // filter out ignored mods
+             foreach (IModMetadata mod in mods.Where(p => p.IsIgnored))
+                 this.Monitor.Log($"  Skipped {mod.GetRelativePathWithRoot()} (folder name starts with a dot).");
+@@ -495,6 +509,7 @@ internal class SCore : IDisposable
+ 
+             // load mods
+             mods = resolver.ProcessDependencies(mods, modDatabase).ToArray();
++            SwitchBootTiming.Mark(this.Monitor, "manifests validated and sorted");
+             this.LoadMods(mods, this.Toolkit.JsonHelper, this.ContentCore, modDatabase);
+ 
+             // check for software likely to cause issues
+@@ -1830,6 +1845,8 @@ internal class SCore : IDisposable
+         }
+ 
+         // validate all content files
++        var integrityTimer = System.Diagnostics.Stopwatch.StartNew();
++        SwitchBootTiming.Mark(this.Monitor, $"content integrity check started ({hashes.Count} files to hash, on a background thread)");
+         List<string>? modifiedFiles = null;
+         using (MD5 md5 = MD5.Create())
+         {
+@@ -1850,6 +1867,7 @@ internal class SCore : IDisposable
+                 }
+             }
+         }
++        this.Monitor.Log($"[{SwitchBootTiming.Stamp()}] content integrity check done in {integrityTimer.Elapsed.TotalSeconds:0.0} s (this line's JIT figures are for its own thread)");
+ 
+         // log missing files
+         if (hashes.Count > 0)
+@@ -1934,6 +1952,7 @@ internal class SCore : IDisposable
+         this.ReloadTranslations(loaded);
+ 
+         // initialize loaded non-content-pack mods
++        SwitchBootTiming.Mark(this.Monitor, "mod assemblies loaded (and rewritten)");
+         this.Monitor.Log("Launching mods...", LogLevel.Debug);
+         foreach (IModMetadata metadata in loadedMods)
+         {
+@@ -1984,6 +2003,7 @@ internal class SCore : IDisposable
+         this.ModRegistry.AreAllModsInitialized = true;
+ 
+         this.Monitor.Log("Mods loaded and ready!", LogLevel.Debug);
++        SwitchBootTiming.Mark(this.Monitor, "mods launched (their Entry methods ran)");
+     }
+ 
+     /// <summary>Load a given mod.</summary>
+diff --git a/src/SMAPI/Framework/SwitchAssetTiming.cs b/src/SMAPI/Framework/SwitchAssetTiming.cs
+new file mode 100644
+index 0000000..e4308d3
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchAssetTiming.cs
+@@ -0,0 +1,76 @@
++using System;
++using System.Collections.Concurrent;
++using System.Diagnostics;
++using System.Threading;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: how long asset loads take, split into reading files from the SD card and the rest (decoding, mod edits, texture upload). Public so SwitchTweaks can read it.</summary>
++public static class SwitchAssetTiming
++{
++    /// <summary>One top-level asset load (nested loads are part of it).</summary>
++    public sealed record Entry(string Name, double TotalMs, double ReadMs, long ReadBytes, bool OnMainThread);
++
++    /// <summary>Time spent reading files, all threads (Stopwatch ticks).</summary>
++    public static long ReadTicks;
++
++    /// <summary>Bytes read, all threads.</summary>
++    public static long ReadBytes;
++
++    /// <summary>Files read, all threads.</summary>
++    public static long ReadFiles;
++
++    /// <summary>Finished top-level loads, oldest first; the reader takes them out.</summary>
++    public static readonly ConcurrentQueue<Entry> Recent = new();
++
++    [ThreadStatic] private static int Depth;
++    [ThreadStatic] private static long ThreadReadTicks;
++    [ThreadStatic] private static long ThreadReadBytes;
++    [ThreadStatic] private static bool IsMainThread;
++    [ThreadStatic] private static bool MainThreadKnown;
++
++    /// <summary>Record a file read.</summary>
++    public static void AddRead(long ticks, long bytes)
++    {
++        Interlocked.Add(ref SwitchAssetTiming.ReadTicks, ticks);
++        Interlocked.Add(ref SwitchAssetTiming.ReadBytes, bytes);
++        Interlocked.Increment(ref SwitchAssetTiming.ReadFiles);
++        SwitchAssetTiming.ThreadReadTicks += ticks;
++        SwitchAssetTiming.ThreadReadBytes += bytes;
++    }
++
++    /// <summary>Convert Stopwatch ticks to milliseconds.</summary>
++    public static double Ms(long ticks)
++    {
++        return ticks * 1000.0 / Stopwatch.Frequency;
++    }
++
++    /// <summary>Start timing a load; returns a token for <see cref="End"/>.</summary>
++    internal static (long start, long readTicks, long readBytes) Begin()
++    {
++        SwitchAssetTiming.Depth++;
++        return (Stopwatch.GetTimestamp(), SwitchAssetTiming.ThreadReadTicks, SwitchAssetTiming.ThreadReadBytes);
++    }
++
++    /// <summary>Finish timing a load started with <see cref="Begin"/>.</summary>
++    internal static void End(string name, (long start, long readTicks, long readBytes) token)
++    {
++        SwitchAssetTiming.Depth--;
++        if (SwitchAssetTiming.Depth != 0)
++            return;
++        if (!SwitchAssetTiming.MainThreadKnown)
++        {
++            SwitchAssetTiming.MainThreadKnown = true;
++            SwitchAssetTiming.IsMainThread = !Thread.CurrentThread.IsBackground;
++        }
++        SwitchAssetTiming.Recent.Enqueue(new Entry(
++            name,
++            SwitchAssetTiming.Ms(Stopwatch.GetTimestamp() - token.start),
++            SwitchAssetTiming.Ms(SwitchAssetTiming.ThreadReadTicks - token.readTicks),
++            SwitchAssetTiming.ThreadReadBytes - token.readBytes,
++            SwitchAssetTiming.IsMainThread
++        ));
++        while (SwitchAssetTiming.Recent.Count > 2000)
++            SwitchAssetTiming.Recent.TryDequeue(out _);
++    }
++}
+diff --git a/src/SMAPI/Framework/SwitchBootTiming.cs b/src/SMAPI/Framework/SwitchBootTiming.cs
+new file mode 100644
+index 0000000..b43bff2
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchBootTiming.cs
+@@ -0,0 +1,32 @@
++using System;
++using System.Runtime.InteropServices;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: boot stages on the host's clock (seconds since the host started), with the main thread's compile (JIT) time so far, to split a slow boot into its steps.</summary>
++internal static class SwitchBootTiming
++{
++    [DllImport("Switch2Host", EntryPoint = "uptime_ms")]
++    private static extern long HostUptimeMs();
++
++    /// <summary>The current stage stamp: "boot 12.345 s | main-thread JIT 8.1 s, 4512 methods | GC 3/1/0".</summary>
++    public static string Stamp()
++    {
++        string at;
++        try
++        {
++            at = $"{SwitchBootTiming.HostUptimeMs() / 1000.0:0.000} s";
++        }
++        catch
++        {
++            at = "?";
++        }
++        return $"boot {at} | main-thread JIT {System.Runtime.JitInfo.GetCompilationTime(currentThread: true).TotalSeconds:0.0} s, {System.Runtime.JitInfo.GetCompiledMethodCount(currentThread: true)} methods | GC {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)}";
++    }
++
++    /// <summary>Log a boot stage.</summary>
++    public static void Mark(IMonitor monitor, string stage)
++    {
++        monitor.Log($"[{SwitchBootTiming.Stamp()}] {stage}");
++    }
++}
+diff --git a/src/SMAPI/Framework/SwitchFileChecks.cs b/src/SMAPI/Framework/SwitchFileChecks.cs
+new file mode 100644
+index 0000000..6342637
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchFileChecks.cs
+@@ -0,0 +1,23 @@
++using System.IO;
++using System.Threading;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: counts for content packs' file-exists checks (<see cref="ContentPack.HasFile"/>), which are remembered instead of asking the SD card each time. no_file_check_cache.txt in the game folder turns that off.</summary>
++public static class SwitchFileChecks
++{
++    internal static readonly bool Enabled = !File.Exists(Path.Combine(EarlyConstants.GamePath, "no_file_check_cache.txt"));
++
++    /// <summary>Checks answered from memory.</summary>
++    public static long Cached;
++
++    /// <summary>Checks that asked the SD card, and how long they took (Stopwatch ticks).</summary>
++    public static long Queries;
++    public static long QueryTicks;
++
++    internal static void AddQuery(long ticks)
++    {
++        Interlocked.Increment(ref SwitchFileChecks.Queries);
++        Interlocked.Add(ref SwitchFileChecks.QueryTicks, ticks);
++    }
++}
+diff --git a/src/SMAPI/Framework/SwitchFrameTiming.cs b/src/SMAPI/Framework/SwitchFrameTiming.cs
+new file mode 100644
+index 0000000..84c3355
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchFrameTiming.cs
+@@ -0,0 +1,44 @@
++using System;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: mod event handler time on the main thread since the last <see cref="Take"/> (SwitchTweaks' hitch log takes it once per frame).</summary>
++public static class SwitchFrameTiming
++{
++    [ThreadStatic]
++    private static bool IsMainThread;
++    private static bool MainThreadKnown;
++
++    private static double HandlerMs;
++    private static string? TopName;
++    private static double TopMs;
++
++    /// <summary>Mark the calling thread as the one to count (the game's main thread).</summary>
++    public static void SetMainThread()
++    {
++        SwitchFrameTiming.IsMainThread = true;
++        SwitchFrameTiming.MainThreadKnown = true;
++    }
++
++    internal static void AddHandler(string name, double ms)
++    {
++        if (!SwitchFrameTiming.MainThreadKnown || !SwitchFrameTiming.IsMainThread)
++            return;
++        SwitchFrameTiming.HandlerMs += ms;
++        if (ms > SwitchFrameTiming.TopMs)
++        {
++            SwitchFrameTiming.TopMs = ms;
++            SwitchFrameTiming.TopName = name;
++        }
++    }
++
++    /// <summary>Get the handler time since the last call (total, and the slowest handler), and start again.</summary>
++    public static (double totalMs, string? topName, double topMs) Take()
++    {
++        var result = (SwitchFrameTiming.HandlerMs, SwitchFrameTiming.TopName, SwitchFrameTiming.TopMs);
++        SwitchFrameTiming.HandlerMs = 0;
++        SwitchFrameTiming.TopName = null;
++        SwitchFrameTiming.TopMs = 0;
++        return result;
++    }
++}
