@@ -22,6 +22,7 @@ Vulkan), and SMAPI's Harmony patching works through kaiHEN's JIT memory.
 - [Building](#building)
 - [Icon and loading screen](#icon-and-loading-screen)
 - [Installing on the SD card](#installing-on-the-sd-card)
+- [Playing without mods](#playing-without-mods)
 - [Mods](#mods)
 - [Controls](#controls)
 - [Options (files in the app folder)](#options-files-in-the-app-folder)
@@ -218,6 +219,18 @@ For later updates, copy only the files that changed. `Content/` and `runtime/` r
 Saves and settings live under `sdmc:/switch/stardew/home/`. Back that folder up before you
 update anything.
 
+## Playing without mods
+
+Mods are optional. Either way works:
+
+- **SMAPI with no mods:** leave `Mods/` with only what `make smapi` puts there (ConsoleCommands,
+  SaveBackup, SwitchTweaks). The game runs through SMAPI as usual, and you can add mods later.
+- **No SMAPI at all:** put an empty `vanilla.txt` in `sdmc:/switch/stardew/`, or skip `make smapi`
+  entirely (then only `make package-stardew` is needed). The launcher starts the plain game. It
+  also starts much faster, since nothing has to load mods.
+
+Your saves work in either mode, as long as they don't depend on content from a mod.
+
 ## Mods
 
 Install SMAPI mods as on a PC: unzip each mod into `sdmc:/switch/stardew/Mods/`, one folder per
@@ -229,6 +242,23 @@ large content mods (Ridgeside Village, for example) have been run this way.
 - **Mods with native libraries** (anything that ships `.dylib`, `.so` or `.dll` native code)
   won't work.
 - Mods that need Steam, the network or the desktop clipboard can't do those things here.
+
+### Tested mods
+
+These are the only mods tested so far, all together, with SMAPI 4.3.2 on the Switch 2 (from the
+SMAPI log of the test setup). Other mods may well work, but haven't been tried; mods with native
+code won't (see above).
+
+| Mod | Version |
+|---|---|
+| Content Patcher | 2.9.1 |
+| SpaceCore | 1.28.4 |
+| Farm Type Manager (FTM) | 1.26.1 |
+| Custom Companions | 5.1.0 |
+| Stardew Valley Expanded (SMAPI component, Content Patcher pack and FTM pack) | 1.15.11 |
+| Ridgeside Village (SMAPI component, Content Patcher, Custom Companions and FTM packs) | 2.5.17 |
+| Console Commands and Save Backup (come with SMAPI) | 4.3.2 |
+| Switch Tweaks (this project) | 1.0.0 |
 
 ### SwitchTweaks
 
@@ -324,7 +354,8 @@ then show how far it got: compare them with a log from a good run.
 
 ## Known issues
 
-- **Timings** (Switch 2, with SVE, Ridgeside Village and about 100 mods, measured on one setup):
+- **Timings** (Switch 2, with the [tested mods](#tested-mods): SVE, Ridgeside Village and their
+  frameworks, measured on one setup):
   the title screen is ready about 30–40 s after launch, and a save loads in about 28 s. Plain
   game without mods (`vanilla.txt`) is much faster.
 - **Stutters that remain:**
