@@ -1,0 +1,168 @@
+# Technical details
+
+The README covers building, installing and playing. This file has the rest: how the pieces fit, our patches, SwitchTweaks' internals, the loading screen and icon, tuning switches, reading crashes, and timings.
+
+## How it fits together
+
+| Piece | Where it comes from | What it does |
+|---|---|---|
+| CoreCLR 9.0.7 for Switch 2 | `asuasu/dotnet-runtime-ounce` (via ounce-the-spire-2), plus our `patches/*.patch` | The .NET runtime and JIT, built as a static library. |
+| .NET 9.0.7 base class library | Microsoft's `Microsoft.NETCore.App.Runtime.osx-arm64` 9.0.7 package from nuget.org | The managed framework DLLs in `runtime/` on the SD card. |
+| Native host | `host/` | The `.nro`. It starts CoreCLR, provides SDL2, OpenAL, GL and input, answers the P/Invokes the game and MonoGame make, shows a loading screen, and logs to SD. |
+| Launcher | `managed/StardewLauncher` | Sets up paths and starts SMAPI, or the plain game. |
+| SmapiSwitch | `managed/SmapiSwitch` | Makes Harmony (MonoMod) work on .NET 9 and with kaiHEN's code memory. |
+| SwitchTweaks | `managed/SwitchTweaks` (a SMAPI mod) | Console-specific adjustments; see [Mods](#mods). |
+| SMAPI 4.3.2 | Built from source (`work/smapi`, tag 4.3.2) with `patches/smapi/switch2.patch` | The mod loader. |
+| MonoGame | The game's own `MonoGame.Framework.dll` (3.8.0.1641) | The game's framework. The stage-2 test app uses the same version from NuGet. |
+| Stardew Valley | **Your** macOS install | Copied into `dist/` by `make package-stardew`; never part of this repo. |
+
+The host's source is in `host/source` (runtime start-up, logging, exit and thread handling, CPU
+boost) and `host/source-mg` (SDL/MonoGame glue, touch/keyboard/mouse input, rumble, loading
+screen, game-specific native stubs).
+
+## Runtime and SMAPI patches
+
+`make coreclr` applies every `patches/*.patch` to the runtime checkout once, in name order, and
+records them in `work/sts2/work/dotnet-runtime/.ounce-applied-patches`. Details are in
+`patches/README.md`.
+
+| Patch | What it fixes |
+|---|---|
+| `coreclr-accept-x64-il-assemblies.patch` | The macOS game's own DLLs are IL-only but marked x64 (it runs under Rosetta there). The binder and loader accept them on arm64. |
+| `coreclr-hostcodeheap-kaihen-staging.patch` | On kaiHEN, writes to code memory go to a staging copy and appear only when published. The code heap for DynamicMethods (which Harmony uses) read its free list back too early, so the first DynamicMethod threw OutOfMemoryException. |
+| `coreclr-rwblock-exact-release.patch` | Several threads compiling at once could release another writer's mapping ("The RW block to unmap was not found"). Each writer now releases exactly its own block. |
+| `coreclr-interleaved-backout-kaihen.patch` | Two threads creating DynamicMethods for the same module at once: the loser's backout wrote straight into read-only code memory and the process died silently. It now writes through the staging copy. |
+| `patches/smapi/switch2.patch` | SMAPI: uses rooted paths for the game folder (the runtime reports `sdmc:/...`). Decodes mod PNGs with the host's native libpng (there is no native SkiaSharp on the console), falling back to MonoGame's managed decoder. Keeps a cache of mod maps converted from `.tmx` to `.tbin` in `cache/maps/`. Remembers which files content packs have asked about, instead of asking the SD card each time. Adds timing for the boot, assets, event handlers and frames, used by SwitchTweaks' hitch log. |
+
+## Icon and loading screen
+
+The repository has no game art. Both the icon and the loading screen use the art of **your own
+copy of the game**, read when you build or when the app starts:
+
+- **Icon:** `make host-stardew` runs `tools/game_icon.sh`, which makes
+  `host/icons/stardew-game.jpg` (256x256) from your install: the title-screen "STARDEW VALLEY"
+  sign (`Content/LooseSprites/logo.xnb`, decoded with the host's XNB reader built for the Mac by
+  `tools/xnb2rgba.c`) fitted to the width over a blue gradient. The build puts it in the `.nro`.
+  That needs Pillow; without it, the Mac app icon (`Contents/Resources/App.icns`, enlarged) is
+  used instead. Pass `GAME=...` as for `package-stardew` if your install isn't in the default
+  Steam place. Without an install the build uses your own 256x256 JPEG at
+  `host/icons/stardew.jpg` if there is one, else libnx's default icon.
+- **Loading screen:** at start-up the host reads two of the game's own files from the SD card
+  (`dist/` has them after `make package-stardew`) with a small XNB/LZX reader
+  (`host/source-mg/xnb.c`):
+  - the water tile from `Content/Maps/summer_beach.xnb` (the 16x16 tile at x 144, y 0), which
+    fills the screen. It drifts up and slightly left, with an old-console scanline wobble, and
+    neighbouring columns are staggered so the grid isn't obvious. It sits over a blue gradient
+    fixed to the screen;
+  - a few things lying in the water (rocks, pebbles, a bottle, specks) from
+    `Content/Maps/spring_outdoorsTileSheet.xnb` (16x16 at x 352 y 1072, x 384 y 1056,
+    x 384 y 960, x 368 y 1072), scattered sparingly under the ripples and tinted by the gradient.
+
+  The status text and the bouncing dots are drawn on top. native.log says where the tile and
+  sprites came from (`splash: water tile from summer_beach.xnb ...`). If those files can't be
+  read, the screen falls back to the plain background.
+
+### Changing the loading screen
+
+`tools/make_splash.py` makes `host/source-mg/splash_data.h` (the status texts, a background,
+and optional art), then rebuild with `make host-stardew`. Without that file the build uses
+`host/source-mg/splash_data_default.h` (plain, with the game's water at run time).
+
+```sh
+# a picture of your own instead of the water, fitted to the middle with blurred sides
+python3 tools/make_splash.py path/to/picture.jpg host/source-mg/splash_data.h
+# the water, with your own gradient
+python3 tools/make_splash.py --none host/source-mg/splash_data.h --gradient 00a2ff 2b4288 40
+```
+
+| Option | Meaning |
+|---|---|
+| `--none` | In place of the picture: no picture, only the water. |
+| `--gradient FROM TO DEGREES` | The background gradient, top-left colour to bottom-right colour (default `00a2ff 2b4288 40`). |
+| `--tile PATH` | A 16x16 tile used if the game's water tile can't be read (with a picture: the tile fills the sides). |
+| `--tile-scale N` | Screen pixels per tile pixel (default 4). |
+| `--stuff PATH` | A 16x16 sprite used if the game's sprites can't be read; repeat it for several. A picture without alpha (a JPEG) has its near-black background made see-through. |
+| `--stuff-chance F` | How many of the 256x256 cells get a sprite, 0 to 1 (default 0.45). |
+
+The script needs Pillow (`pip3 install pillow`). Pictures in `host/icons/` (`*.png`, `*.jpg`) and
+`splash_data.h` are in `.gitignore`, so art you don't own never gets committed.
+
+## SwitchTweaks
+
+Installed by `make smapi` into `Mods/SwitchTweaks`. It:
+
+- **Streams mod music.** Music and ambient cues that mods add through `Data/AudioChanges` are
+  switched to streaming. Otherwise each one is decoded whole into memory at startup, and again
+  every time Content Patcher touches that asset. Sound effects are left alone.
+- **Precompiles game code** once SMAPI and the mods are loaded, on spare CPU cores, so fewer
+  hitches happen in play. The log line `Precompiling done: ...` shows how long it took.
+- **CPU boost.** The host turns on the faster CPU mode (`FastLoad`) at launch. SwitchTweaks keeps it
+  on until the boot's work is done, then only while a save loads.
+- **Moves work onto the black screen** at the start of a day: it loads every NPC's dialogue file
+  (otherwise each loads mid-play, about 13 ms apiece) and sets up the game menu once (the
+  first menu used to take about 0.7 s to open).
+- **Logs hitches.** Every frame slower than `HitchMs` gets a line in SMAPI's log with what the
+  main thread did in it: update, draw and the rest; the slowest mod event handlers; timed
+  methods; JIT compiling; GC pauses; assets loaded; and SD card file checks. A summary of the
+  biggest causes follows after loading a save. Lines start with `hitch`.
+- Optionally **spreads the ten-minute update** (`spread_ten_minute.txt`; off by default).
+
+Options, in `Mods/SwitchTweaks/config.json` (created on first run):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `PrecompileCode` | `true` | Precompile the game's methods after launch. |
+| `PrecompileThreads` | `0` | Threads for that; `0` means one per spare core, up to 3. |
+| `LogHitches` | `true` | Log slow frames (see above). |
+| `HitchMs` | `33` | A frame at least this long (ms) counts as a hitch. |
+| `ExtraTimedMethods` | `[]` | More methods to time in the hitch log, as `"Namespace.Type:Method"` (`.ctor` for constructors). |
+
+## Tuning and diagnostic switches
+
+Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
+
+| File | Effect |
+|---|---|
+| `no_splash.txt` | No loading screen. |
+| `static_splash.txt` | A still loading screen instead of the animated one. |
+| `no_map_cache.txt` | Don't use or build the converted-map cache (`cache/maps/`). |
+| `managed_png.txt` | Decode mod PNG images with the C# decoder instead of the host's native libpng one. |
+| `no_early_serializers.txt` | Make the save serializers on the main thread instead of on spare cores during startup. |
+| `gc_default.txt` | Use the runtime's default gen0 GC budget instead of 64 MiB. |
+| `gen0_mib.txt` (containing a number) | Use that many MiB as the gen0 GC budget. |
+| `spread_ten_minute.txt` | At each in-game ten minutes, update the other locations a few per frame instead of all in one frame. Off by default: it can make several small stutters in a row. |
+| `no_dialogue_preload.txt` | Don't load every NPC's dialogue at the start of each day. |
+| `no_menu_warmup.txt` | Don't set up a game menu in the background at the start of the first day. |
+| `no_file_check_cache.txt` | Ask the SD card every time a content pack checks whether a file exists, instead of remembering. |
+
+## Reading a crash
+
+If the process dies of a CPU fault and the console reports it, native.log
+ends with `CRASH:` lines: the fault type, the PC, LR and FAR registers, and a frame-pointer
+backtrace. Each address is labelled `host+0x...` (our native code) or `JIT code` (a managed
+method). Turn `host+` offsets into functions and source lines with:
+
+```sh
+tools/symbolize.sh 0x1234ab 0x2345cd
+```
+
+It runs `addr2line` on `host/stardew.elf` inside the `ounce-devkit` image. Use The `.elf` must be from the same build as the `.nro` that
+crashed.
+
+On retail firmware a crash often isn't reported at all, and the log just stops. The last lines
+then show how far it got: compare them with a log from a good run.
+
+## Timings and remaining stutters
+
+Measured on one setup with the tested mods (SVE, Ridgeside Village and their frameworks): the
+title screen is ready about 30–40 s after launch, and a save loads in about 28 s. The plain game
+without mods is much faster.
+
+- Warping between locations takes about 0.5–0.9 s with many Content Patcher packs: Content
+  Patcher re-checks all of its patches (about 400) on every warp.
+- With Farm Type Manager, the start of each day freezes for several seconds on the black screen
+  while it spawns forage, ores and monsters.
+- The ten-minute clock update can cause a short hitch with hundreds of locations.
+- Occasional garbage-collection pauses (gen1, about 0.1–0.4 s).
+- Saved compiled code (ReadyToRun) was tried and reverted: precompiling the game's DLLs with
+  crossgen2 crashed while the first precompiled DLL loaded.
