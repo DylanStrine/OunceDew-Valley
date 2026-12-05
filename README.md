@@ -1,4 +1,4 @@
-# stardew-switch2
+# Ouncedew-Valley
 
 Run the PC (macOS) release of **Stardew Valley 1.6** with **SMAPI 4.3.2** and mods on a
 **Nintendo Switch 2**, as kaiHEN homebrew.
