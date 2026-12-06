@@ -32,10 +32,12 @@ SOURCES     := source source-mg
 DEFINES     := -DHOST_APP_MONOGAME -DHOST_APP_STARDEW
 APP_LIBS    := $(MG_LIBS)
 APP_TITLE   := stardew-switch2
-# splash_sound.c, and big_alloc.c's malloc for big blocks
+# splash_sound.c, big_alloc.c's malloc for big blocks and getrlimit, and stat_cache.c
 APP_LDFLAGS := -Wl,--wrap=SDL_OpenAudioDevice \
                -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
-               -Wl,--wrap=malloc_usable_size -Wl,--wrap=heapGetFreeSize
+               -Wl,--wrap=malloc_usable_size -Wl,--wrap=heapGetFreeSize -Wl,--wrap=getrlimit \
+               -Wl,--wrap=stat -Wl,--wrap=lstat -Wl,--wrap=open -Wl,--wrap=unlink \
+               -Wl,--wrap=rename -Wl,--wrap=mkdir -Wl,--wrap=rmdir
 else
 TARGET      := dotnet-hello
 BUILD       := build

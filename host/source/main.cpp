@@ -230,6 +230,9 @@ static int run_dotnet()
             printf("GC: gen0 budget %ld MiB (gen0_mib.txt picks another; gc_default.txt for the runtime's default)\n", mib);
         }
     }
+#ifdef HOST_APP_STARDEW
+    setenv("DOTNET_InitialExecMemoryPercent", "0", 1); // saves 1 GiB; see __wrap_getrlimit in big_alloc.c
+#endif
     setenv("DOTNET_HOST_PATH", MAIN_ASSEMBLY, 1);
 
     std::string tpa;

@@ -32,7 +32,7 @@ records them in `work/sts2/work/dotnet-runtime/.ounce-applied-patches`. Details 
 | `coreclr-hostcodeheap-kaihen-staging.patch` | On kaiHEN, writes to code memory go to a staging copy and appear only when published. The code heap for DynamicMethods (which Harmony uses) read its free list back too early, so the first DynamicMethod threw OutOfMemoryException. |
 | `coreclr-rwblock-exact-release.patch` | Several threads compiling at once could release another writer's mapping ("The RW block to unmap was not found"). Each writer now releases exactly its own block. |
 | `coreclr-interleaved-backout-kaihen.patch` | Two threads creating DynamicMethods for the same module at once: the loser's backout wrote straight into read-only code memory and the process died silently. It now writes through the staging copy. |
-| `patches/smapi/switch2.patch` | SMAPI: uses rooted paths for the game folder (the runtime reports `sdmc:/...`). Decodes mod PNGs with the host's native libpng (there is no native SkiaSharp on the console), falling back to MonoGame's managed decoder. Keeps a cache of mod maps converted from `.tmx` to `.tbin` in `cache/maps/`. Remembers which files content packs have asked about, instead of asking the SD card each time. Adds timing for the boot, assets, event handlers and frames, used by SwitchTweaks' hitch log. |
+| `patches/smapi/switch2.patch` | SMAPI: uses rooted paths for the game folder (the runtime reports `sdmc:/...`). Decodes mod PNGs with the host's native libpng (there is no native SkiaSharp on the console), falling back to MonoGame's managed decoder. Keeps a cache of mod maps converted from `.tmx` to `.tbin` in `cache/maps/`. Remembers which files content packs have asked about, instead of asking the SD card each time, and the asset names it has parsed. Skips locations where nothing changed when it looks for changes each tick. Writes its log on a thread of its own. Adds timing for the boot, assets, event handlers and frames, used by SwitchTweaks' hitch log. |
 
 ## Icon and loading screen
 
@@ -102,6 +102,10 @@ graphics driver's 16 MiB pieces. libounce's malloc can fit only one such piece i
 heap, so with a big mod pack the driver ran out (wrong textures) with 1.5 GiB still free. Lines in
 `native.log` that start with `memory:` show what is in use; `REFUSED` means it really ran out.
 
+The same file stops the runtime from setting aside 1 GiB for compiled code when it starts, which this
+port doesn't use (compiled code goes into kaiHEN's own memory). That leaves the GC more room for new
+segments; when it was refused them, the game froze for about 3 seconds every few seconds.
+
 ## SwitchTweaks
 
 Installed by `make smapi` into `Mods/SwitchTweaks`. It:
@@ -117,14 +121,27 @@ Installed by `make smapi` into `Mods/SwitchTweaks`. It:
 - **Precompiles game code** once SMAPI and the mods are loaded, on spare CPU cores, so fewer
   hitches happen in play. The log line `Precompiling done: ...` shows how long it took.
 - **CPU boost.** The host turns on the faster CPU mode (`FastLoad`) at launch. SwitchTweaks keeps it
-  on until the boot's work is done, then only while a save loads.
+  on until the boot's work is done, then only while a save loads (with `cpu_boost.txt`, while playing too).
 - **Moves work onto the black screen** at the start of a day: it loads every NPC's dialogue file
   (otherwise each loads mid-play, about 13 ms apiece) and sets up the game menu once (the
   first menu used to take about 0.7 s to open).
-- **Logs hitches.** Every frame slower than `HitchMs` gets a line in SMAPI's log with what the
+- **Logs hitches**, with `debug_logs.txt` (see the README). Every frame slower than `HitchMs` gets a line in SMAPI's log with what the
   main thread did in it: update, draw and the rest; the slowest mod event handlers; timed
   methods; JIT compiling; GC pauses; assets loaded; and SD card file checks. A summary of the
-  biggest causes follows after loading a save. Lines start with `hitch`.
+  biggest causes follows after loading a save. Lines start with `hitch`. Every 10 s in a save, a line
+  starting with `frames:` has the frame rate, the average time of each part of a frame and how much
+  is drawn. With an empty `boost_test.txt` as well, the CPU boost goes on and off every 30 s in a save,
+  to compare the two.
+- **Profiler**, with empty `debug_logs.txt` and `profile.txt` files: the host looks at the main thread 400
+  times a second (`host/source-mg/profiler.c`), and every 20 s SMAPI's log gets a `profile:` report of the
+  game, mod and driver code it was in. Native addresses are offsets in `host/stardew.elf` from the same
+  build. The log gets long and the game a little slower, so only for tests.
+- **NPC Map Locations** works out where every NPC is twice a second, even with no map showing (about
+  17 ms each time with a big mod pack). In single-player it's now only done while the map page is open,
+  and every 2 s for that mod's minimap.
+- **Content Patcher Animations** notes each sprite drawn, to know which textures to animate, and parses the
+  texture's asset name each time (about a fifth of the main thread's time on a busy farm). Each texture is
+  now noted in one picture out of 8; the mod only asks whether it was drawn in the last 5 seconds.
 - Optionally **spreads the ten-minute update** (`spread_ten_minute.txt`; off by default).
 
 Options, in `Mods/SwitchTweaks/config.json` (created on first run):
@@ -133,7 +150,7 @@ Options, in `Mods/SwitchTweaks/config.json` (created on first run):
 |---|---|---|
 | `PrecompileCode` | `true` | Precompile the game's methods after launch. |
 | `PrecompileThreads` | `0` | Threads for that; `0` means one per spare core, up to 3. |
-| `LogHitches` | `true` | Log slow frames (see above). |
+| `LogHitches` | `true` | Log slow frames (see above). Only with `debug_logs.txt`. |
 | `HitchMs` | `33` | A frame at least this long (ms) counts as a hitch. |
 | `ExtraTimedMethods` | `[]` | More methods to time in the hitch log, as `"Namespace.Type:Method"` (`.ctor` for constructors). |
 
@@ -153,7 +170,7 @@ Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
 | `spread_ten_minute.txt` | At each in-game ten minutes, update the other locations a few per frame instead of all in one frame. Off by default: it can make several small stutters in a row. |
 | `no_dialogue_preload.txt` | Don't load every NPC's dialogue at the start of each day. |
 | `no_menu_warmup.txt` | Don't set up a game menu in the background at the start of the first day. |
-| `no_file_check_cache.txt` | Ask the SD card every time a content pack checks whether a file exists, instead of remembering. |
+| `no_file_check_cache.txt` | Ask the SD card every time something checks whether a file under `Mods` or `Content` exists, instead of remembering (`host/source-mg/stat_cache.c` and SMAPI's `HasFile`). |
 
 ## Display modes
 

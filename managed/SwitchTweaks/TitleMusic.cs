@@ -3,7 +3,7 @@
 // Title screen music. If the music is muted (volume 0) when the game gets to a track, the game drops
 // the request without making the track, so unmuting later stays silent until another track is asked
 // for. Here the track is asked for again when that has happened and the volume is up. The music's
-// state is also logged whenever it changes at the title, to find out why it was silent.
+// state is also logged whenever it changes at the title (with debug_logs.txt).
 
 using StardewModdingAPI;
 using StardewValley;
@@ -26,7 +26,7 @@ internal static class TitleMusic
 
         string track = Game1.requestedMusicTrack;
         var song = Game1.currentSong;
-        if (Logged < LogLimit)
+        if (ModEntry.DebugLogs && Logged < LogLimit)
         {
             // volumes rounded down to "off / fading / on", so a fade isn't a line per frame
             string Level(float now, float target) => now <= 0 ? "0" : now < target ? "fading" : "up";

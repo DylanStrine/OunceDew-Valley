@@ -17,7 +17,7 @@ internal static class MethodTimer
     [ThreadStatic]
     private static bool IsMainThread;
 
-    private static readonly Dictionary<MethodBase, string> Names = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<MethodBase, string> Names = new(); // read by timed methods while others are still being patched
     private static readonly Dictionary<string, (double ms, int calls)> ThisFrame = new();
 
     /// <summary>Mark the calling thread as the one whose calls are counted (the game's main thread).</summary>

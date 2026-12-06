@@ -31,6 +31,75 @@ index 89012a1..f9d1fa6 100644
      }
  
      /// <summary>Get metadata for mapping assemblies to the current platform.</summary>
+diff --git a/src/SMAPI/Framework/ContentCoordinator.cs b/src/SMAPI/Framework/ContentCoordinator.cs
+index 15ac93f..bd7f2f7 100644
+--- a/src/SMAPI/Framework/ContentCoordinator.cs
++++ b/src/SMAPI/Framework/ContentCoordinator.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Diagnostics.CodeAnalysis;
+ using System.Globalization;
+@@ -78,6 +79,9 @@ internal class ContentCoordinator : IDisposable
+     /// <summary>The language enum values indexed by locale code.</summary>
+     private Lazy<Dictionary<string, LocalizedContentManager.LanguageCode>> LocaleCodes;
+ 
++    /// <summary>Switch 2: the asset names parsed so far, without and with locales (see <see cref="ParseAssetName"/>). Replaced when <see cref="LocaleCodes"/> changes.</summary>
++    private volatile ConcurrentDictionary<string, AssetName>[] ParsedAssetNames = ContentCoordinator.NewParsedAssetNames();
++
+     /// <summary>The cached asset load/edit operations to apply, indexed by asset name.</summary>
+     private readonly TickCacheDictionary<IAssetName, AssetOperationGroup?> AssetOperationsByKey = new();
+ 
+@@ -223,6 +227,7 @@ internal class ContentCoordinator : IDisposable
+         // update locale cache for custom languages, and load it now (since languages added later won't work)
+         var customLanguages = DataLoader.AdditionalLanguages(this.MainContentManager);
+         this.LocaleCodes = new Lazy<Dictionary<string, LocalizedContentManager.LanguageCode>>(() => this.GetLocaleCodes(customLanguages));
++        this.ParsedAssetNames = ContentCoordinator.NewParsedAssetNames(); // after LocaleCodes
+         _ = this.LocaleCodes.Value;
+     }
+ 
+@@ -279,14 +284,32 @@ internal class ContentCoordinator : IDisposable
+     /// <exception cref="ArgumentException">The <paramref name="rawName"/> is null or empty.</exception>
+     public AssetName ParseAssetName(string rawName, bool allowLocales)
+     {
+-        return !string.IsNullOrWhiteSpace(rawName)
+-            ? AssetName.Parse(
+-                rawName: rawName,
+-                parseLocale: allowLocales
+-                    ? locale => this.LocaleCodes.Value.TryGetValue(locale, out LocalizedContentManager.LanguageCode langCode) ? langCode : null
+-                    : _ => null
+-            )
+-            : throw new ArgumentException("The asset name can't be null or empty.", nameof(rawName));
++        if (string.IsNullOrWhiteSpace(rawName))
++            throw new ArgumentException("The asset name can't be null or empty.", nameof(rawName));
++
++        // Switch 2: remember parsed names. Some mods parse a name for each sprite drawn. An asset
++        // name never changes once it's made, so everyone can share it. (This reads the lookup
++        // before LocaleCodes, so a name parsed with old codes can't end up in a new lookup.)
++        ConcurrentDictionary<string, AssetName> parsed = this.ParsedAssetNames[allowLocales ? 1 : 0];
++        if (parsed.TryGetValue(rawName, out AssetName? name))
++            return name;
++
++        name = AssetName.Parse(
++            rawName: rawName,
++            parseLocale: allowLocales
++                ? locale => this.LocaleCodes.Value.TryGetValue(locale, out LocalizedContentManager.LanguageCode langCode) ? langCode : null
++                : _ => null
++        );
++        if (parsed.Count >= 50_000) // in case a mod makes up names without end
++            parsed.Clear();
++        parsed[rawName] = name;
++        return name;
++    }
++
++    /// <summary>Switch 2: get empty lookups for <see cref="ParsedAssetNames"/>.</summary>
++    private static ConcurrentDictionary<string, AssetName>[] NewParsedAssetNames()
++    {
++        return [new(StringComparer.Ordinal), new(StringComparer.Ordinal)];
+     }
+ 
+     /// <summary>Get whether this asset is mapped to a mod folder.</summary>
 diff --git a/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs b/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs
 index 37d9327..b13b737 100644
 --- a/src/SMAPI/Framework/ContentManagers/BaseContentManager.cs
@@ -677,6 +746,175 @@ index 0000000..4310e35
 +        mod.LogAsMod($"[timing] {eventName} handler took {ms:0} ms: JIT {jitMs:0} ms, SD reads {readMs:0} ms, GCs {gcs / 1000000}/{gcs / 1000 % 1000}/{gcs % 1000} (gen2/gen1/gen0).", LogLevel.Trace);
 +    }
 +}
+diff --git a/src/SMAPI/Framework/Logging/LogFileManager.cs b/src/SMAPI/Framework/Logging/LogFileManager.cs
+index 29767b2..44816d5 100644
+--- a/src/SMAPI/Framework/Logging/LogFileManager.cs
++++ b/src/SMAPI/Framework/Logging/LogFileManager.cs
+@@ -1,9 +1,17 @@
+ using System;
+ using System.IO;
++using System.Text;
++using System.Threading;
+ 
+ namespace StardewModdingAPI.Framework.Logging;
+ 
+ /// <summary>Manages reading and writing to log file.</summary>
++/// <remarks>
++///   Switch 2: the lines are written by a thread of its own. Each write to the SD card takes a while,
++///   and the thread which logged a line used to wait for it: 14–37% of the main thread's time while a
++///   save was loading. The thread writes as soon as there's anything to write, so the file is only
++///   ever a moment behind; <see cref="Flush"/> waits for it (errors do, see <see cref="Monitor"/>).
++/// </remarks>
+ internal class LogFileManager : IDisposable
+ {
+     /*********
+@@ -12,6 +20,21 @@ internal class LogFileManager : IDisposable
+     /// <summary>The underlying stream writer.</summary>
+     private readonly StreamWriter Stream;
+ 
++    /// <summary>The text not handed to the writer thread yet.</summary>
++    private StringBuilder Pending = new();
++
++    /// <summary>The lock for the fields in this class.</summary>
++    private readonly object Lock = new();
++
++    /// <summary>The number of lines logged, and how many of those are in the file.</summary>
++    private long Logged, Written;
++
++    /// <summary>Whether the log file is being closed, or the writer thread has ended.</summary>
++    private bool IsClosing, IsEnded;
++
++    /// <summary>The thread which writes the file.</summary>
++    private readonly Thread Writer;
++
+ 
+     /*********
+     ** Accessors
+@@ -36,7 +59,9 @@ internal class LogFileManager : IDisposable
+         Directory.CreateDirectory(logDir);
+ 
+         // open log file stream
+-        this.Stream = new StreamWriter(path, append: false) { AutoFlush = true };
++        this.Stream = new StreamWriter(path, append: false);
++        this.Writer = new Thread(this.WriteLoop) { IsBackground = true, Name = "SMAPI log" };
++        this.Writer.Start();
+     }
+ 
+     /// <summary>Write a message to the log.</summary>
+@@ -45,12 +70,86 @@ internal class LogFileManager : IDisposable
+     {
+         // always use Windows-style line endings for convenience
+         // (Linux/macOS editors are fine with them, Windows editors often require them)
+-        this.Stream.Write(message + "\r\n");
++        lock (this.Lock)
++        {
++            if (this.IsClosing || this.IsEnded)
++                return;
++            this.Pending.Append(message).Append("\r\n");
++            this.Logged++;
++            System.Threading.Monitor.PulseAll(this.Lock);
++        }
++    }
++
++    /// <summary>Wait until everything logged so far is in the file.</summary>
++    public void Flush()
++    {
++        lock (this.Lock)
++        {
++            long target = this.Logged;
++            while (this.Written < target && !this.IsEnded)
++                System.Threading.Monitor.Wait(this.Lock);
++        }
+     }
+ 
+     /// <summary>Release all resources.</summary>
+     public void Dispose()
+     {
+-        this.Stream.Dispose();
++        lock (this.Lock)
++        {
++            this.IsClosing = true;
++            System.Threading.Monitor.PulseAll(this.Lock);
++        }
++        this.Writer.Join();
++    }
++
++
++    /*********
++    ** Private methods
++    *********/
++    /// <summary>Write the logged text to the file until it's closed.</summary>
++    private void WriteLoop()
++    {
++        StringBuilder text = new();
++        try
++        {
++            while (true)
++            {
++                long logged;
++                lock (this.Lock)
++                {
++                    while (this.Pending.Length == 0 && !this.IsClosing)
++                        System.Threading.Monitor.Wait(this.Lock);
++                    if (this.Pending.Length == 0)
++                        break;
++                    (text, this.Pending) = (this.Pending, text);
++                    logged = this.Logged;
++                }
++
++                this.Stream.Write(text);
++                this.Stream.Flush();
++                text.Clear();
++
++                lock (this.Lock)
++                {
++                    this.Written = logged;
++                    System.Threading.Monitor.PulseAll(this.Lock);
++                }
++            }
++            this.Stream.Dispose();
++        }
++        catch (Exception ex)
++        {
++            // e.g. the SD card is full; the game can go on without a log
++            Console.Error.WriteLine($"SMAPI can't write its log file any more: {ex.Message}");
++        }
++        finally
++        {
++            lock (this.Lock)
++            {
++                this.IsEnded = true;
++                this.Pending.Clear();
++                System.Threading.Monitor.PulseAll(this.Lock);
++            }
++        }
+     }
+ }
+diff --git a/src/SMAPI/Framework/Logging/LogManager.cs b/src/SMAPI/Framework/Logging/LogManager.cs
+index 59edad2..dac26df 100644
+--- a/src/SMAPI/Framework/Logging/LogManager.cs
++++ b/src/SMAPI/Framework/Logging/LogManager.cs
+@@ -170,6 +170,7 @@ internal class LogManager : IDisposable
+         try
+         {
+             File.WriteAllText(Constants.FatalCrashMarker, string.Empty);
++            this.LogFile.Flush(); // Switch 2
+             File.Copy(this.LogFile.Path, Constants.FatalCrashLog, overwrite: true);
+         }
+         catch (Exception ex)
+diff --git a/src/SMAPI/Framework/Monitor.cs b/src/SMAPI/Framework/Monitor.cs
+index 8e13ab1..5c2952a 100644
+--- a/src/SMAPI/Framework/Monitor.cs
++++ b/src/SMAPI/Framework/Monitor.cs
+@@ -165,6 +165,8 @@ internal class Monitor : IMonitor
+ 
+         // write to log file
+         this.LogFile.WriteLine(fullMessage);
++        if (level is ConsoleLogLevel.Error or ConsoleLogLevel.Alert or ConsoleLogLevel.Critical)
++            this.LogFile.Flush(); // Switch 2: make sure it's in the file, in case the game ends here
+     }
+ 
+     /// <summary>Generate a message prefix for the current time.</summary>
 diff --git a/src/SMAPI/Framework/SCore.cs b/src/SMAPI/Framework/SCore.cs
 index 036ec76..5580cc1 100644
 --- a/src/SMAPI/Framework/SCore.cs
@@ -805,6 +1043,403 @@ index 036ec76..5580cc1 100644
      }
  
      /// <summary>Load a given mod.</summary>
+diff --git a/src/SMAPI/Framework/SnapshotItemListDiff.cs b/src/SMAPI/Framework/SnapshotItemListDiff.cs
+index 6442142..c24a877 100644
+--- a/src/SMAPI/Framework/SnapshotItemListDiff.cs
++++ b/src/SMAPI/Framework/SnapshotItemListDiff.cs
+@@ -47,8 +47,27 @@ internal class SnapshotItemListDiff
+     /// <param name="stackSizes">The items with their previous stack sizes.</param>
+     /// <param name="changes">The inventory changes, or <c>null</c> if nothing changed.</param>
+     /// <returns>Returns whether anything changed.</returns>
+-    public static bool TryGetChanges(ISet<Item> added, ISet<Item> removed, IDictionary<Item, int> stackSizes, [NotNullWhen(true)] out SnapshotItemListDiff? changes)
++    public static bool TryGetChanges(ISet<Item> added, ISet<Item> removed, Dictionary<Item, int> stackSizes, [NotNullWhen(true)] out SnapshotItemListDiff? changes)
+     {
++        // Switch 2: this runs for each chest on each tick, so check for the usual case first
++        if (added.Count == 0 && removed.Count == 0)
++        {
++            bool changed = false;
++            foreach ((Item item, int oldStack) in stackSizes)
++            {
++                if (item.Stack != oldStack)
++                {
++                    changed = true;
++                    break;
++                }
++            }
++            if (!changed)
++            {
++                changes = null;
++                return false;
++            }
++        }
++
+         KeyValuePair<Item, int>[] sizesChanged = stackSizes.Where(p => p.Key.Stack != p.Value).ToArray();
+         if (sizesChanged.Any() || added.Any() || removed.Any())
+         {
+diff --git a/src/SMAPI/Framework/StateTracking/ChestTracker.cs b/src/SMAPI/Framework/StateTracking/ChestTracker.cs
+index 5a6c4c5..832b5f2 100644
+--- a/src/SMAPI/Framework/StateTracking/ChestTracker.cs
++++ b/src/SMAPI/Framework/StateTracking/ChestTracker.cs
+@@ -16,7 +16,7 @@ internal class ChestTracker : IDisposable
+     ** Fields
+     *********/
+     /// <summary>The item stack sizes as of the last update.</summary>
+-    private readonly IDictionary<Item, int> StackSizes;
++    private readonly Dictionary<Item, int> StackSizes;
+ 
+     /// <summary>Items added since the last update.</summary>
+     private readonly HashSet<Item> Added = new(new ObjectReferenceComparer<Item>());
+@@ -57,6 +57,8 @@ internal class ChestTracker : IDisposable
+     {
+         // update watcher
+         this.InventoryWatcher.Update();
++        if (!this.InventoryWatcher.IsChanged && this.Removed.Count == 0)
++            return; // Switch 2: nothing to do
+         foreach (Item item in this.InventoryWatcher.Added)
+             this.Added.Add(item);
+         foreach (Item item in this.InventoryWatcher.Removed)
+@@ -74,8 +76,12 @@ internal class ChestTracker : IDisposable
+     public void Reset()
+     {
+         // update stack sizes
+-        foreach (Item item in this.StackSizes.Keys)
+-            this.StackSizes[item] = item.Stack;
++        foreach ((Item item, int oldStack) in this.StackSizes)
++        {
++            int stack = item.Stack;
++            if (stack != oldStack)
++                this.StackSizes[item] = stack;
++        }
+         foreach (Item item in this.Added)
+             this.StackSizes[item] = item.Stack;
+ 
+diff --git a/src/SMAPI/Framework/StateTracking/FieldWatchers/NetCollectionWatcher.cs b/src/SMAPI/Framework/StateTracking/FieldWatchers/NetCollectionWatcher.cs
+index 37c5507..e24a8a1 100644
+--- a/src/SMAPI/Framework/StateTracking/FieldWatchers/NetCollectionWatcher.cs
++++ b/src/SMAPI/Framework/StateTracking/FieldWatchers/NetCollectionWatcher.cs
+@@ -87,6 +87,7 @@ internal class NetCollectionWatcher<TValue> : BaseDisposableWatcher, ICollection
+     private void OnValueAdded(TValue value)
+     {
+         this.AddedImpl.Add(value);
++        SwitchWatcherChanges.Count++;
+     }
+ 
+     /// <summary>A callback invoked when an entry is removed from the collection.</summary>
+@@ -94,5 +95,6 @@ internal class NetCollectionWatcher<TValue> : BaseDisposableWatcher, ICollection
+     private void OnValueRemoved(TValue value)
+     {
+         this.RemovedImpl.Add(value);
++        SwitchWatcherChanges.Count++;
+     }
+ }
+diff --git a/src/SMAPI/Framework/StateTracking/FieldWatchers/NetDictionaryWatcher.cs b/src/SMAPI/Framework/StateTracking/FieldWatchers/NetDictionaryWatcher.cs
+index 6ccb5cf..8753c68 100644
+--- a/src/SMAPI/Framework/StateTracking/FieldWatchers/NetDictionaryWatcher.cs
++++ b/src/SMAPI/Framework/StateTracking/FieldWatchers/NetDictionaryWatcher.cs
+@@ -95,6 +95,7 @@ internal class NetDictionaryWatcher<TKey, TValue, TField, TSerialDict, TSelf> :
+     private void OnValueAdded(TKey key, TValue value)
+     {
+         this.PairsAdded[key] = value;
++        SwitchWatcherChanges.Count++;
+     }
+ 
+     /// <summary>A callback invoked when an entry is removed from the dictionary.</summary>
+@@ -103,5 +104,6 @@ internal class NetDictionaryWatcher<TKey, TValue, TField, TSerialDict, TSelf> :
+     private void OnValueRemoved(TKey key, TValue value)
+     {
+         this.PairsRemoved.TryAdd(key, value);
++        SwitchWatcherChanges.Count++;
+     }
+ }
+diff --git a/src/SMAPI/Framework/StateTracking/LocationTracker.cs b/src/SMAPI/Framework/StateTracking/LocationTracker.cs
+index 4f0e811..3caee92 100644
+--- a/src/SMAPI/Framework/StateTracking/LocationTracker.cs
++++ b/src/SMAPI/Framework/StateTracking/LocationTracker.cs
+@@ -1,6 +1,5 @@
+ using System;
+ using System.Collections.Generic;
+-using System.Linq;
+ using Microsoft.Xna.Framework;
+ using StardewModdingAPI.Framework.StateTracking.FieldWatchers;
+ using StardewValley;
+@@ -20,6 +19,9 @@ internal class LocationTracker : IWatcher
+     /// <summary>The underlying watchers.</summary>
+     private readonly List<IWatcher> Watchers = [];
+ 
++    /// <summary>Switch 2: the <see cref="SwitchWatcherChanges.Count"/> when none of the <see cref="Watchers"/> had a change, if known.</summary>
++    private int? UnchangedAt;
++
+ 
+     /*********
+     ** Accessors
+@@ -28,7 +30,21 @@ internal class LocationTracker : IWatcher
+     public string Name { get; }
+ 
+     /// <inheritdoc />
+-    public bool IsChanged => this.Watchers.Any(p => p.IsChanged);
++    public bool IsChanged
++    {
++        get
++        {
++            // Switch 2: this runs for each location on each tick, so avoid asking each watcher
++            if (this.UnchangedAt == SwitchWatcherChanges.Count)
++                return false;
++            foreach (IWatcher watcher in this.Watchers)
++            {
++                if (watcher.IsChanged)
++                    return true;
++            }
++            return false;
++        }
++    }
+ 
+     /// <summary>The tracked location.</summary>
+     public GameLocation Location { get; }
+@@ -55,7 +71,7 @@ internal class LocationTracker : IWatcher
+     public ICollectionWatcher<Furniture> FurnitureWatcher { get; }
+ 
+     /// <summary>Tracks items added or removed to chests.</summary>
+-    public IDictionary<Vector2, ChestTracker> ChestWatchers { get; } = new Dictionary<Vector2, ChestTracker>();
++    public Dictionary<Vector2, ChestTracker> ChestWatchers { get; } = new();
+ 
+ 
+     /*********
+@@ -93,23 +109,34 @@ internal class LocationTracker : IWatcher
+     /// <inheritdoc />
+     public void Update()
+     {
+-        foreach (IWatcher watcher in this.Watchers)
+-            watcher.Update();
++        // Switch 2: the location's own watchers are told about changes as they happen, so they have
++        // nothing to do here. With hundreds of locations those calls added up.
++        if (this.UnchangedAt != SwitchWatcherChanges.Count && this.ObjectsWatcher.IsChanged)
++            this.UpdateChestWatcherList(added: this.ObjectsWatcher.Added, removed: this.ObjectsWatcher.Removed);
+ 
+-        this.UpdateChestWatcherList(added: this.ObjectsWatcher.Added, removed: this.ObjectsWatcher.Removed);
+-
+-        foreach (var watcher in this.ChestWatchers)
+-            watcher.Value.Update();
++        if (this.ChestWatchers.Count > 0)
++        {
++            foreach (ChestTracker watcher in this.ChestWatchers.Values)
++                watcher.Update();
++        }
+     }
+ 
+     /// <inheritdoc />
+     public void Reset()
+     {
+-        foreach (IWatcher watcher in this.Watchers)
+-            watcher.Reset();
++        int changes = SwitchWatcherChanges.Count;
++        if (this.UnchangedAt != changes)
++        {
++            foreach (IWatcher watcher in this.Watchers)
++                watcher.Reset();
++            this.UnchangedAt = changes;
++        }
+ 
+-        foreach (var watcher in this.ChestWatchers)
+-            watcher.Value.Reset();
++        if (this.ChestWatchers.Count > 0)
++        {
++            foreach (ChestTracker watcher in this.ChestWatchers.Values)
++                watcher.Reset();
++        }
+     }
+ 
+     /// <inheritdoc />
+diff --git a/src/SMAPI/Framework/StateTracking/PlayerTracker.cs b/src/SMAPI/Framework/StateTracking/PlayerTracker.cs
+index c757f23..1920b78 100644
+--- a/src/SMAPI/Framework/StateTracking/PlayerTracker.cs
++++ b/src/SMAPI/Framework/StateTracking/PlayerTracker.cs
+@@ -16,10 +16,10 @@ internal class PlayerTracker : IDisposable
+     ** Fields
+     *********/
+     /// <summary>The player's inventory as of the last reset.</summary>
+-    private IDictionary<Item, int> PreviousInventory;
++    private Dictionary<Item, int> PreviousInventory;
+ 
+     /// <summary>The player's inventory change as of the last update.</summary>
+-    private IDictionary<Item, int> CurrentInventory;
++    private Dictionary<Item, int> CurrentInventory;
+ 
+     /// <summary>The player's last valid location.</summary>
+     private GameLocation? LastValidLocation;
+@@ -105,7 +105,7 @@ internal class PlayerTracker : IDisposable
+     /// <returns>Returns whether anything changed.</returns>
+     public bool TryGetInventoryChanges([NotNullWhen(true)] out SnapshotItemListDiff? changes)
+     {
+-        IDictionary<Item, int> current = this.GetInventory();
++        Dictionary<Item, int> current = this.GetInventory();
+ 
+         ISet<Item> added = new HashSet<Item>(new ObjectReferenceComparer<Item>());
+         ISet<Item> removed = new HashSet<Item>(new ObjectReferenceComparer<Item>());
+@@ -135,7 +135,7 @@ internal class PlayerTracker : IDisposable
+     ** Private methods
+     *********/
+     /// <summary>Get the player's current inventory.</summary>
+-    private IDictionary<Item, int> GetInventory()
++    private Dictionary<Item, int> GetInventory()
+     {
+         return this.Player.Items
+             .Where(n => n != null)
+diff --git a/src/SMAPI/Framework/StateTracking/Snapshots/LocationSnapshot.cs b/src/SMAPI/Framework/StateTracking/Snapshots/LocationSnapshot.cs
+index c042557..76b7780 100644
+--- a/src/SMAPI/Framework/StateTracking/Snapshots/LocationSnapshot.cs
++++ b/src/SMAPI/Framework/StateTracking/Snapshots/LocationSnapshot.cs
+@@ -10,6 +10,13 @@ namespace StardewModdingAPI.Framework.StateTracking.Snapshots;
+ /// <summary>A frozen snapshot of a tracked game location.</summary>
+ internal class LocationSnapshot
+ {
++    /*********
++    ** Fields
++    *********/
++    /// <summary>Switch 2: whether the last update found any changes, which the next one must clear.</summary>
++    private bool HasChanges;
++
++
+     /*********
+     ** Accessors
+     *********/
+@@ -55,21 +62,41 @@ internal class LocationSnapshot
+     /// <param name="watcher">The watcher to snapshot.</param>
+     public void Update(LocationTracker watcher)
+     {
++        // Switch 2: skip the usual case (no changes, and none to clear)
++        bool isChanged = watcher.IsChanged;
++        if (!isChanged && !this.HasChanges && watcher.ChestWatchers.Count == 0)
++            return;
++
+         // main lists
+-        this.Buildings.Update(watcher.BuildingsWatcher);
+-        this.Debris.Update(watcher.DebrisWatcher);
+-        this.LargeTerrainFeatures.Update(watcher.LargeTerrainFeaturesWatcher);
+-        this.Npcs.Update(watcher.NpcsWatcher);
+-        this.Objects.Update(watcher.ObjectsWatcher);
+-        this.TerrainFeatures.Update(watcher.TerrainFeaturesWatcher);
+-        this.Furniture.Update(watcher.FurnitureWatcher);
++        if (isChanged || this.HasChanges)
++            this.UpdateLists(watcher);
+ 
+         // chest inventories
+-        this.ChestItems.Clear();
++        if (this.ChestItems.Count > 0)
++            this.ChestItems.Clear();
+         foreach (ChestTracker tracker in watcher.ChestWatchers.Values)
+         {
+             if (tracker.TryGetInventoryChanges(out SnapshotItemListDiff? changes))
+                 this.ChestItems[tracker.Chest] = changes;
+         }
++
++        this.HasChanges = isChanged || this.ChestItems.Count > 0;
++    }
++
++
++    /*********
++    ** Private methods
++    *********/
++    /// <summary>Update the tracked values for everything but chest inventories.</summary>
++    /// <param name="watcher">The watcher to snapshot.</param>
++    private void UpdateLists(LocationTracker watcher)
++    {
++        this.Buildings.Update(watcher.BuildingsWatcher);
++        this.Debris.Update(watcher.DebrisWatcher);
++        this.LargeTerrainFeatures.Update(watcher.LargeTerrainFeaturesWatcher);
++        this.Npcs.Update(watcher.NpcsWatcher);
++        this.Objects.Update(watcher.ObjectsWatcher);
++        this.TerrainFeatures.Update(watcher.TerrainFeaturesWatcher);
++        this.Furniture.Update(watcher.FurnitureWatcher);
+     }
+ }
+diff --git a/src/SMAPI/Framework/StateTracking/Snapshots/WorldLocationsSnapshot.cs b/src/SMAPI/Framework/StateTracking/Snapshots/WorldLocationsSnapshot.cs
+index 9eb06bb..4b5220a 100644
+--- a/src/SMAPI/Framework/StateTracking/Snapshots/WorldLocationsSnapshot.cs
++++ b/src/SMAPI/Framework/StateTracking/Snapshots/WorldLocationsSnapshot.cs
+@@ -16,6 +16,10 @@ internal class WorldLocationsSnapshot
+     /// <summary>The pooled list instance for <see cref="GetMissingLocations"/>.</summary>
+     private static readonly List<GameLocation> PooledMissingLocations = [];
+ 
++    /// <summary>Switch 2: the tracker of the last update, and its <see cref="WorldLocationsTracker.Version"/> then.</summary>
++    private WorldLocationsTracker? LastWatcher;
++    private int LastVersion;
++
+ 
+     /*********
+     ** Accessors
+@@ -38,8 +42,14 @@ internal class WorldLocationsSnapshot
+         this.LocationList.Update(watcher.IsLocationListChanged, watcher.Added, watcher.Removed);
+ 
+         // remove missing locations
+-        foreach (var key in this.GetMissingLocations(watcher))
+-            this.LocationsDict.Remove(key);
++        // (Switch 2: only if the tracked locations changed since the last update)
++        if (!object.ReferenceEquals(this.LastWatcher, watcher) || this.LastVersion != watcher.Version)
++        {
++            foreach (var key in this.GetMissingLocations(watcher))
++                this.LocationsDict.Remove(key);
++            this.LastWatcher = watcher;
++            this.LastVersion = watcher.Version;
++        }
+ 
+         // update locations
+         foreach (LocationTracker locationWatcher in watcher.Locations)
+diff --git a/src/SMAPI/Framework/StateTracking/SwitchWatcherChanges.cs b/src/SMAPI/Framework/StateTracking/SwitchWatcherChanges.cs
+new file mode 100644
+index 0000000..d291c25
+--- /dev/null
++++ b/src/SMAPI/Framework/StateTracking/SwitchWatcherChanges.cs
+@@ -0,0 +1,9 @@
++namespace StardewModdingAPI.Framework.StateTracking;
++
++/// <summary>Switch 2: counts the changes seen by the watchers which are told about changes as they happen (net collections and dictionaries).</summary>
++/// <remarks>While the number stays the same, nothing changed in any location, so <see cref="LocationTracker"/> doesn't need to ask each of its watchers. With hundreds of locations that's most of the work.</remarks>
++internal static class SwitchWatcherChanges
++{
++    /// <summary>A number which goes up after each change.</summary>
++    public static int Count;
++}
+diff --git a/src/SMAPI/Framework/StateTracking/WorldLocationsTracker.cs b/src/SMAPI/Framework/StateTracking/WorldLocationsTracker.cs
+index 4c7d88d..aed463f 100644
+--- a/src/SMAPI/Framework/StateTracking/WorldLocationsTracker.cs
++++ b/src/SMAPI/Framework/StateTracking/WorldLocationsTracker.cs
+@@ -47,7 +47,10 @@ internal class WorldLocationsTracker : IWatcher
+     public bool IsChanged => this.IsLocationListChanged || this.Locations.Any(p => p.IsChanged);
+ 
+     /// <summary>The tracked locations.</summary>
+-    public IEnumerable<LocationTracker> Locations => this.LocationDict.Values;
++    public Dictionary<GameLocation, LocationTracker>.ValueCollection Locations => this.LocationDict.Values;
++
++    /// <summary>Switch 2: a number which goes up each time a location starts or stops being tracked.</summary>
++    public int Version { get; private set; }
+ 
+     /// <summary>The locations removed since the last update.</summary>
+     public ICollection<GameLocation> Added { get; } = new HashSet<GameLocation>(new ObjectReferenceComparer<GameLocation>());
+@@ -217,6 +220,7 @@ internal class WorldLocationsTracker : IWatcher
+         // add location
+         this.Added.Add(location);
+         this.LocationDict[location] = new LocationTracker(location);
++        this.Version++;
+ 
+         // add buildings
+         this.Add(location.buildings);
+@@ -247,6 +251,7 @@ internal class WorldLocationsTracker : IWatcher
+ 
+             // remove
+             this.LocationDict.Remove(location);
++            this.Version++;
+             watcher.Dispose();
+             this.Remove(location.buildings);
+         }
+@@ -274,7 +279,7 @@ internal class WorldLocationsTracker : IWatcher
+ 
+         foreach (LocationTracker watcher in this.LocationDict.Values)
+         {
+-            if (watcher.IsChanged)
++            if (watcher.IsChanged && watcher.BuildingsWatcher.IsChanged)
+                 list.Add(watcher);
+         }
+ 
 diff --git a/src/SMAPI/Framework/SwitchAssetTiming.cs b/src/SMAPI/Framework/SwitchAssetTiming.cs
 new file mode 100644
 index 0000000..e4308d3

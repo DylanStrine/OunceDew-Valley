@@ -223,7 +223,11 @@ public static class Program
             AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("UNHANDLED: " + e.ExceptionObject);
             // Every exception, caught or not, with a stack trace for the first few (a stack trace is
             // slow to make here, so later ones get a one-line note; the total is in the stats).
-            AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+            // Detailed logs: only with an empty debug_logs.txt in the app folder (SwitchTweaks
+            // checks the same file).
+            bool debugLogs = File.Exists(Path.Combine(Dir, "debug_logs.txt"));
+            Log(debugLogs ? "debug_logs.txt found: detailed logs on" : "detailed logs off (an empty debug_logs.txt in " + Dir + " turns them on)");
+            if (debugLogs) AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
             {
                 int n = Interlocked.Increment(ref _firstChance);
                 if (n <= FirstChanceDetailed)
@@ -233,8 +237,8 @@ public static class Program
                 else if (n == FirstChanceLimit + 1)
                     Log("first-chance: limit reached, not logging more");
             };
-            StartStats();
-            AppDomain.CurrentDomain.AssemblyLoad += (_, e) => Log($"loaded {e.LoadedAssembly.GetName().Name} {e.LoadedAssembly.GetName().Version}");
+            if (debugLogs) StartStats();
+            if (debugLogs) AppDomain.CurrentDomain.AssemblyLoad += (_, e) => Log($"loaded {e.LoadedAssembly.GetName().Name} {e.LoadedAssembly.GetName().Version}");
 
             if (!File.Exists(Path.Combine(Dir, "Stardew Valley.dll")) || !Directory.Exists(Path.Combine(Dir, "Content")))
             {

@@ -264,4 +264,23 @@ uint64_t __wrap_heapGetFreeSize(void)
     return __real_heapGetFreeSize() + room;
 }
 
+#ifndef BIG_ALLOC_TEST
+#include <sys/resource.h>
+
+int __real_getrlimit(int resource, struct rlimit *limit);
+
+// At startup the runtime reserves 1 GiB of addresses for compiled code. Here a reservation is real
+// memory, and compiled code goes elsewhere (kaiHEN's JIT mappings), so it was 1 GiB lost: the GC
+// then couldn't get new segments and did a full collection (about 3 s) every few seconds. The runtime
+// takes DOTNET_InitialExecMemoryPercent (0, set in main.cpp) of the address space limit, if there
+// is one. This limit is the 128 TiB the GC assumes without one, so nothing else changes.
+int __wrap_getrlimit(int resource, struct rlimit *limit)
+{
+    if (resource != RLIMIT_AS || !limit)
+        return __real_getrlimit(resource, limit);
+    limit->rlim_cur = limit->rlim_max = (rlim_t)1 << 47;
+    return 0;
+}
+#endif
+
 #endif

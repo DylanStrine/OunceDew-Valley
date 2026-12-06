@@ -142,8 +142,36 @@ int switch2host_png_info(const uint8_t *data, int length, int *width, int *heigh
 int switch2host_png_decode(const uint8_t *data, int length, uint8_t *pixels, int64_t pixels_length);
 const char *switch2host_png_error(void);
 
+#ifdef HOST_APP_STARDEW
+// source-mg/profiler.c
+int32_t switch2host_profile_start(void);
+int32_t switch2host_profile_take(uint64_t *out, int32_t max_samples);
+void *switch2host_profile_method(uint64_t pc);
+int32_t switch2host_profile_is_dynamic(void *method);
+const char *switch2host_profile_name(void *method);
+int64_t switch2host_profile_offset(uint64_t pc);
+// stat_cache.c
+void switch2host_stat_cache_counts(uint64_t *out);
+#endif
+
 void *switch2host_resolve(const char *entrypoint_name)
 {
+#ifdef HOST_APP_STARDEW
+    if (strcmp(entrypoint_name, "profile_start") == 0)
+        return (void *)switch2host_profile_start;
+    if (strcmp(entrypoint_name, "profile_take") == 0)
+        return (void *)switch2host_profile_take;
+    if (strcmp(entrypoint_name, "profile_method") == 0)
+        return (void *)switch2host_profile_method;
+    if (strcmp(entrypoint_name, "profile_is_dynamic") == 0)
+        return (void *)switch2host_profile_is_dynamic;
+    if (strcmp(entrypoint_name, "profile_name") == 0)
+        return (void *)switch2host_profile_name;
+    if (strcmp(entrypoint_name, "profile_offset") == 0)
+        return (void *)switch2host_profile_offset;
+    if (strcmp(entrypoint_name, "stat_cache_counts") == 0)
+        return (void *)switch2host_stat_cache_counts;
+#endif
     if (strcmp(entrypoint_name, "png_info") == 0)
         return (void *)switch2host_png_info;
     if (strcmp(entrypoint_name, "png_decode") == 0)

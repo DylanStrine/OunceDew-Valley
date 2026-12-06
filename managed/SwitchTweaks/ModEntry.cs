@@ -31,7 +31,7 @@ public sealed class ModEntry : Mod
         /// <summary>Threads for precompiling (0: one per spare core, up to 3).</summary>
         public int PrecompileThreads { get; set; }
 
-        /// <summary>Log frames slower than HitchMs, with what the main thread did in them (compiling, GC, assets loaded).</summary>
+        /// <summary>With debug_logs.txt: log frames slower than HitchMs, with what the main thread did in them (compiling, GC, assets loaded).</summary>
         public bool LogHitches { get; set; } = true;
 
         /// <summary>A frame at least this long (ms) counts as a hitch.</summary>
@@ -84,16 +84,56 @@ public sealed class ModEntry : Mod
 
     private ModConfig Config = new();
 
+    /// <summary>Detailed logs (hitches, timings, speed checks) are only made with an empty debug_logs.txt in the app folder; the launcher checks the same file.</summary>
+    internal static readonly bool DebugLogs = File.Exists("/switch/stardew/debug_logs.txt");
+
     // CPU boost (faster CPU, slower GPU): the host turns it on at launch; it stays on until the
-    // boot's work is done (precompiling included), then only while a save loads.
+    // boot's work is done (precompiling included), then only while a save loads, or with
+    // cpu_boost.txt also while playing.
     private bool Boosted = true;
     private volatile bool BootDone;
+
+    /// <summary>With cpu_boost.txt: keep the boost on in a save too.</summary>
+    private static readonly bool BoostInSave = File.Exists("/switch/stardew/cpu_boost.txt");
+
+    /// <summary>A test (boost_test.txt with debug_logs.txt): in a save, the boost is on and off for 30 s in turn, to compare the frame rates in the log.</summary>
+    private static readonly bool BoostTest = DebugLogs && File.Exists("/switch/stardew/boost_test.txt");
 
     [DllImport("Switch2Host", EntryPoint = "thread_set_core")]
     private static extern int ThreadSetCore(int core);
 
     [DllImport("Switch2Host", EntryPoint = "cpu_boost")]
     private static extern int CpuBoost(int on);
+
+    [DllImport("Switch2Host", EntryPoint = "stat_cache_counts")]
+    private static extern unsafe void StatCacheCounts(ulong* counts);
+
+    private static readonly ulong[] FileCheckBuffer = new ulong[4];
+    private static bool NoFileCheckCounts;
+
+    /// <summary>The host's memory of file checks (host/source-mg/stat_cache.c), for the log: checks answered from memory and by the SD card, paths held, and 1 if it's on. Main thread.</summary>
+    private static unsafe ulong[] FileCheckCounts()
+    {
+        if (!NoFileCheckCounts)
+        {
+            try
+            {
+                fixed (ulong* p = FileCheckBuffer)
+                    StatCacheCounts(p);
+            }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+            {
+                NoFileCheckCounts = true; // an older stardew.nro
+            }
+        }
+        return FileCheckBuffer;
+    }
+
+    private static string FileCheckSummary()
+    {
+        ulong[] counts = FileCheckCounts();
+        return NoFileCheckCounts ? "" : $"File checks under Mods and Content: {counts[0]} remembered, {counts[1]} on the SD card, {counts[2]} paths held{(counts[3] == 0 ? ", remembering is OFF" : "")}. ";
+    }
 
     [DllImport("Switch2Host", EntryPoint = "core_mask")]
     private static extern long CoreMask();
@@ -123,6 +163,7 @@ public sealed class ModEntry : Mod
     private bool TitleSeen;
     private volatile bool SpreadTenMinute;
     private bool MenuWarmed;
+    private long LastAsked, LastRemembered;
     private long LastFileQueries, LastFileQueryTicks, LastFileCached;
     // Frame phases (main thread): the last update (UpdateTicking to UpdateTicked) and the draws
     // since, and the GC pause time so far (GC.GetTotalPauseDuration, .NET 7+, read by reflection).
@@ -154,17 +195,24 @@ public sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         this.Config = helper.ReadConfig<ModConfig>();
+        bool logHitches = this.Config.LogHitches && DebugLogs;
         helper.Events.Content.AssetRequested += this.OnAssetRequested;
+        if (Profiler.Enabled)
+            Profiler.Begin(this.Monitor);
         if (File.Exists("/switch/stardew/tiered.txt"))
             this.Monitor.Log("TIMING TEST: tiered.txt is in /switch/stardew, so tiered compilation is ON. This is for measuring only, not for normal play: delete tiered.txt afterwards.", LogLevel.Warn);
-        if (this.Config.LogHitches)
+        if (logHitches)
         {
             StardewModdingAPI.Framework.SwitchFrameTiming.SetMainThread();
             MethodTimer.SetMainThread();
             helper.Events.GameLoop.UpdateTicking += this.OnUpdateTickingForHitches;
             helper.Events.GameLoop.UpdateTicked += (_, _) => this.LastUpdateMs = (Stopwatch.GetTimestamp() - this.UpdateStart) * 1000.0 / Stopwatch.Frequency;
             helper.Events.Display.Rendering += (_, _) => this.DrawStart = Stopwatch.GetTimestamp();
-            helper.Events.Display.Rendered += (_, _) => this.DrawMs += (Stopwatch.GetTimestamp() - this.DrawStart) * 1000.0 / Stopwatch.Frequency;
+            helper.Events.Display.Rendered += (_, _) =>
+            {
+                this.DrawMs += (Stopwatch.GetTimestamp() - this.DrawStart) * 1000.0 / Stopwatch.Frequency;
+                FrameStats.AddDraw(Game1.graphics.GraphicsDevice.Metrics);
+            };
             helper.Events.Specialized.LoadStageChanged += (_, e) =>
             {
                 var stage = e.NewStage;
@@ -194,6 +242,14 @@ public sealed class ModEntry : Mod
         // methods run at the title.
         helper.Events.GameLoop.GameLaunched += (_, _) =>
         {
+            try { DrawTracking.Install(new HarmonyLib.Harmony("SwitchTweaks.DrawTracking"), helper, this.Monitor); }
+            catch (Exception ex) { this.Monitor.Log($"Couldn't set up the Content Patcher Animations change: {ex}", LogLevel.Trace); }
+            if (logHitches)
+            {
+                // these do run at the title, so patch them here, while the main thread can't be in them
+                try { MethodTimer.Install("SwitchTweaks.FrameStats", FrameStats.Methods, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up frame timing: {ex}", LogLevel.Trace); }
+            }
             new Thread(() =>
             {
                 var timer = Stopwatch.StartNew();
@@ -203,12 +259,14 @@ public sealed class ModEntry : Mod
                     try { this.SpreadTenMinute = TenMinuteSpreader.Install(harmony, this.Monitor); }
                     catch (Exception ex) { this.Monitor.Log($"Couldn't set up spreading the ten-minute update: {ex}", LogLevel.Trace); }
                 }
+                try { NpcMapUpdates.Install(harmony, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up the NPC Map Locations change: {ex}", LogLevel.Trace); }
                 if (DisplayModes.Enabled)
                 {
                     try { DisplayModes.Install(harmony, this.Monitor); }
                     catch (Exception ex) { this.Monitor.Log($"Couldn't set up 4K mode: {ex}", LogLevel.Warn); }
                 }
-                if (this.Config.LogHitches)
+                if (logHitches)
                 {
                     try { MethodTimer.Install("SwitchTweaks.MethodTimer", ModConfig.TimedMethods.Concat(this.Config.ExtraTimedMethods).Distinct(), this.Monitor); }
                     catch (Exception ex) { this.Monitor.Log($"Couldn't set up method timing: {ex}", LogLevel.Trace); }
@@ -220,6 +278,7 @@ public sealed class ModEntry : Mod
         {
             if (this.SpreadTenMinute)
                 TenMinuteSpreader.OnUpdateTicked();
+            NpcMapUpdates.OnUpdateTicked(this.Monitor);
             if (DisplayModes.Enabled)
                 DisplayModes.OnUpdateTicked();
         };
@@ -269,7 +328,8 @@ public sealed class ModEntry : Mod
         helper.Events.GameLoop.GameLaunched += (_, _) =>
         {
             this.Monitor.Log($"[{BootStamp()}] game launched (all mods ready)", LogLevel.Trace);
-            SpeedCheck.Run(this.Monitor, "before precompiling");
+            if (DebugLogs)
+                SpeedCheck.Run(this.Monitor, "before precompiling");
             if (this.Config.PrecompileCode)
                 new Thread(() => { this.Precompile(); this.BootDone = true; }) { IsBackground = true, Name = "SwitchTweaks precompile", Priority = ThreadPriority.Lowest }.Start();
             else
@@ -439,6 +499,8 @@ public sealed class ModEntry : Mod
         TimeSpan gcPause = GcPause?.Invoke() ?? TimeSpan.Zero;
         var handlers = StardewModdingAPI.Framework.SwitchFrameTiming.Take();
         var timed = MethodTimer.Take();
+        ulong[] fileChecks = FileCheckCounts();
+        long remembered = (long)fileChecks[0], asked = (long)fileChecks[1];
         long fileQueries = StardewModdingAPI.Framework.SwitchFileChecks.Queries, fileQueryTicks = StardewModdingAPI.Framework.SwitchFileChecks.QueryTicks, fileCached = StardewModdingAPI.Framework.SwitchFileChecks.Cached;
 
         if (!this.TitleSeen && StardewValley.Game1.activeClickableMenu is StardewValley.Menus.TitleMenu)
@@ -451,6 +513,10 @@ public sealed class ModEntry : Mod
         {
             double ms = this.FrameClock.Elapsed.TotalMilliseconds;
             bool loading = StardewValley.Game1.gameMode == StardewValley.Game1.loadingMode || this.SaveLoadTimer != null;
+            if (loading || !StardewModdingAPI.Context.IsWorldReady)
+                FrameStats.Reset();
+            else
+                FrameStats.AddFrame(ms, this.LastUpdateMs, this.DrawMs, handlers.totalMs, timed, this.Boosted, this.Monitor);
             if (ms >= this.Config.HitchMs && this.TitleSeen && !loading)
             {
                 double jitMs = (jit - this.LastJitTime).TotalMilliseconds;
@@ -467,7 +533,7 @@ public sealed class ModEntry : Mod
                     this.HitchCauses.TryGetValue(cause, out var entry);
                     this.HitchCauses[cause] = (entry.ms + causeMs, entry.hitches + 1);
                 }
-                foreach (var t in timed)
+                foreach (var t in timed.Where(t => !FrameStats.IsPart(t.name)))
                     AddCause(t.name, t.ms);
                 if (handlers.topName != null)
                     AddCause("handler " + handlers.topName, handlers.topMs);
@@ -490,9 +556,12 @@ public sealed class ModEntry : Mod
                     this.Monitor.Log(
                         $"hitch {ms:0} ms: update {this.LastUpdateMs:0} ms, draw {this.DrawMs:0} ms, other {Math.Max(0, other):0} ms" +
                         (handlers.totalMs >= 1 ? $"; mod handlers {handlers.totalMs:0} ms (slowest: {handlers.topName} {handlers.topMs:0} ms)" : "") +
-                        (timed.Count > 0 ? "; timed: " + string.Join(", ", timed.Where(t => t.ms >= 1).Take(ms >= 5000 ? 20 : 6).Select(t => $"{t.name} {t.ms:0} ms" + (t.calls > 1 ? $" ({t.calls}x)" : ""))) : "") +
+                        (timed.Count > 0 ? "; timed: " + string.Join(", ", timed.Where(t => t.ms >= 1).Take(ms >= 5000 ? 20 : 10).Select(t => $"{t.name} {t.ms:0} ms" + (t.calls > 1 ? $" ({t.calls}x)" : ""))) : "") +
                         (fileQueries + fileCached > this.LastFileQueries + this.LastFileCached
                             ? $"; file checks: {fileQueries - this.LastFileQueries} on the SD card ({(fileQueryTicks - this.LastFileQueryTicks) * 1000.0 / Stopwatch.Frequency:0} ms), {fileCached - this.LastFileCached} remembered"
+                            : "") +
+                        (asked + remembered > this.LastAsked + this.LastRemembered
+                            ? $"; stat: {asked - this.LastAsked} on the SD card, {remembered - this.LastRemembered} remembered"
                             : "") +
                         $"; JIT {jitMs:0} ms ({methods} methods)" +
                         (gc != "" ? $", GC {gc} (pause {pauseMs:0} ms)" : "") +
@@ -530,6 +599,8 @@ public sealed class ModEntry : Mod
         this.LastGcPause = gcPause;
         this.LastFileQueries = fileQueries;
         this.LastFileQueryTicks = fileQueryTicks;
+        this.LastAsked = asked;
+        this.LastRemembered = remembered;
         this.LastFileCached = fileCached;
         this.DrawMs = 0;
         this.LastUpdateMs = 0;
@@ -573,7 +644,7 @@ public sealed class ModEntry : Mod
         if (this.HitchCount == 0)
             return "Hitches so far: none.";
         string causes = this.HitchCauses.Count == 0 ? "" : " Biggest causes in hitches: " + string.Join(", ", this.HitchCauses.OrderByDescending(p => p.Value.ms).Take(10).Select(p => $"{p.Key} {p.Value.ms / 1000:0.0} s in {p.Value.hitches}")) + ".";
-        return $"Hitches so far: {this.HitchCount} ({this.HitchMsTotal / 1000:0.0} s in all), {this.HitchesWithJit} with compiling (JIT {this.HitchJitMsTotal / 1000:0.0} s of it), {this.HitchesWithGc} with a GC, {this.HitchesWithAssets} with assets loading (assets {this.HitchAssetMs / 1000:0.0} s, of which SD reads {this.HitchReadMs / 1000:0.0} s). SD reads since boot: {StardewModdingAPI.Framework.SwitchAssetTiming.Ms(StardewModdingAPI.Framework.SwitchAssetTiming.ReadTicks) / 1000:0.0} s for {StardewModdingAPI.Framework.SwitchAssetTiming.ReadBytes >> 20} MiB in {StardewModdingAPI.Framework.SwitchAssetTiming.ReadFiles} files. Content pack file checks: {StardewModdingAPI.Framework.SwitchFileChecks.Queries} on the SD card ({StardewModdingAPI.Framework.SwitchFileChecks.QueryTicks * 1000.0 / Stopwatch.Frequency / 1000:0.0} s), {StardewModdingAPI.Framework.SwitchFileChecks.Cached} remembered. {TenMinuteSpreader.Summary()}{causes}";
+        return $"Hitches so far: {this.HitchCount} ({this.HitchMsTotal / 1000:0.0} s in all), {this.HitchesWithJit} with compiling (JIT {this.HitchJitMsTotal / 1000:0.0} s of it), {this.HitchesWithGc} with a GC, {this.HitchesWithAssets} with assets loading (assets {this.HitchAssetMs / 1000:0.0} s, of which SD reads {this.HitchReadMs / 1000:0.0} s). SD reads since boot: {StardewModdingAPI.Framework.SwitchAssetTiming.Ms(StardewModdingAPI.Framework.SwitchAssetTiming.ReadTicks) / 1000:0.0} s for {StardewModdingAPI.Framework.SwitchAssetTiming.ReadBytes >> 20} MiB in {StardewModdingAPI.Framework.SwitchAssetTiming.ReadFiles} files. Content pack file checks: {StardewModdingAPI.Framework.SwitchFileChecks.Queries} on the SD card ({StardewModdingAPI.Framework.SwitchFileChecks.QueryTicks * 1000.0 / Stopwatch.Frequency / 1000:0.0} s), {StardewModdingAPI.Framework.SwitchFileChecks.Cached} remembered. {FileCheckSummary()}{TenMinuteSpreader.Summary()}{causes}";
     }
 
     // (Holding off full GCs during save loads with GCLatencyMode.LowLatency was tried and removed:
@@ -583,16 +654,21 @@ public sealed class ModEntry : Mod
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
         TitleMusic.OnUpdateTicked(this.Monitor);
-        if (!StardewModdingAPI.Context.IsWorldReady)
+        if (DebugLogs && !StardewModdingAPI.Context.IsWorldReady)
             SpeedCheck.RunIfDue(this.Monitor, this.BootDone ? "title, precompiling over" : "title, precompiling");
         bool want = !this.BootDone || StardewValley.Game1.gameMode == StardewValley.Game1.loadingMode;
+        if (BoostInSave && StardewModdingAPI.Context.IsWorldReady)
+            want = true;
+        else if (BoostTest && !want && StardewModdingAPI.Context.IsWorldReady)
+            want = Environment.TickCount64 / 30000 % 2 == 0;
         if (want == this.Boosted)
             return;
         this.Boosted = want;
         try
         {
             CpuBoost(want ? 1 : 0);
-            this.Monitor.Log(want ? "CPU boost on (loading a save)." : "CPU boost off.", LogLevel.Trace);
+            FrameStats.Reset(); // so a line in the log is all one or the other
+            this.Monitor.Log(want ? "CPU boost on." : "CPU boost off.", LogLevel.Trace);
         }
         catch (Exception ex)
         {
