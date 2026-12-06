@@ -41,7 +41,7 @@ endif
 DATA        :=
 INCLUDES    := include
 APP_TITLE   ?= $(TARGET)
-APP_AUTHOR  := Ounce-SMAPI
+APP_AUTHOR  := DylanStrine
 APP_VERSION := 0.1.0
 
 ARCH     := -mcpu=cortex-a78c+crypto -mtp=soft -fPIE
