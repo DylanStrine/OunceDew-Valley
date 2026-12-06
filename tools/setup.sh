@@ -34,16 +34,49 @@ make -C "$STS2" image
 
 # Managed BCL for the runtime directory on the SD card.
 RUNTIME_OUT="$WORK/runtime-$DOTNET_VERSION"
-if [ ! -f "$RUNTIME_OUT/System.Private.CoreLib.dll" ]; then
-    mkdir -p "$WORK/download" "$RUNTIME_OUT"
+RUNTIME_URL="https://www.nuget.org/api/v2/package/Microsoft.NETCore.App.Runtime.osx-arm64/$DOTNET_VERSION"
+RUNTIME_SHA256=461c32b22a6fe2f31849cce1e7cb1c75964e5b46cc9208d91a654d42d9209202
+RUNTIME_COUNT=169   # managed assemblies in lib/net9.0 of that package
+
+pkg_ok() {
+    [ -s "$1" ] && unzip -tq "$1" >/dev/null 2>&1 &&
+        [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$RUNTIME_SHA256" ]
+}
+
+if [ ! -f "$RUNTIME_OUT/System.Private.CoreLib.dll" ] ||
+   [ "$(ls "$RUNTIME_OUT"/*.dll 2>/dev/null | wc -l | tr -d ' ')" -lt "$RUNTIME_COUNT" ]; then
+    mkdir -p "$WORK/download"
     PKG="$WORK/download/runtime.osx-arm64.$DOTNET_VERSION.nupkg"
-    curl -fsSL -o "$PKG" \
-        "https://www.nuget.org/api/v2/package/Microsoft.NETCore.App.Runtime.osx-arm64/$DOTNET_VERSION"
-    rm -rf "$WORK/download/pack" && mkdir -p "$WORK/download/pack"
+    if ! pkg_ok "$PKG"; then
+        n=1
+        while :; do
+            echo "Downloading the .NET $DOTNET_VERSION runtime pack (attempt $n)..."
+            rm -f "$PKG.part"
+            if curl -fsSL --retry 3 --connect-timeout 30 -o "$PKG.part" "$RUNTIME_URL" &&
+               pkg_ok "$PKG.part"; then
+                mv "$PKG.part" "$PKG"
+                break
+            fi
+            if [ "$n" -ge 4 ]; then
+                echo "error: couldn't download a valid runtime pack from $RUNTIME_URL" >&2
+                echo "       (expected SHA-256 $RUNTIME_SHA256; check your network or proxy)" >&2
+                rm -f "$PKG.part"
+                exit 1
+            fi
+            n=$((n + 1))
+            sleep $((n * 5))
+        done
+    fi
+    rm -rf "$WORK/download/pack" "$RUNTIME_OUT"
+    mkdir -p "$WORK/download/pack" "$RUNTIME_OUT"
     (cd "$WORK/download/pack" && unzip -q "$PKG")
+    # Every managed assembly, System.Private.CoreLib included, is in lib/net9.0.
     cp "$WORK/download/pack/runtimes/osx-arm64/lib/net9.0/"*.dll "$RUNTIME_OUT/"
-    # System.Private.CoreLib ships next to the native runtime in the pack.
-    cp "$WORK/download/pack/runtimes/osx-arm64/native/System.Private.CoreLib.dll" "$RUNTIME_OUT/"
+    if [ ! -f "$RUNTIME_OUT/System.Private.CoreLib.dll" ] ||
+       [ "$(ls "$RUNTIME_OUT"/*.dll | wc -l | tr -d ' ')" -lt "$RUNTIME_COUNT" ]; then
+        echo "error: the runtime pack's layout isn't as expected; see $WORK/download/pack" >&2
+        exit 1
+    fi
 fi
 echo "Runtime assemblies: $(ls "$RUNTIME_OUT" | wc -l | tr -d ' ') files in $RUNTIME_OUT"
 
