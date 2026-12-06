@@ -18,6 +18,34 @@ patched CoreCLR 9 (the Switch 2 runtime from
 - **A Switch 2 that can run kaiHEN** (developed on firmware 23.0.1), and an SD card with about
   1 GB free.
 
+## Getting the game
+
+This repository contains source code and scripts only:
+
+- the native host app (`host/`), with the Switch 2 compatibility code and the loading screen;
+- the managed launcher, SmapiSwitch (Harmony and SMAPI support) and the Switch Tweaks mod
+  (`managed/`), plus two small test apps (HelloSwitch2, HelloMonoGame);
+- the CoreCLR and SMAPI patches (`patches/`);
+- the build scripts and developer tools (`build.py`, `Makefile`, `tools/`: setup, packaging,
+  icon and loading-screen makers, a crash symbolizer, and helpers for inspecting your own game's
+  DLLs), and the documentation (`docs/`).
+
+It has no game files, no game art, no decompiled game code and no playable game package. The
+optional prebuilt runtime in its Releases holds only the compiled Switch 2 runtime. You must
+supply your own legally owned Steam copy of Stardew Valley.
+
+Installing the game with Steam on your Mac is enough. You can also download the exact macOS
+Steam version this project was tested with (**1.6.15**) using
+[DepotDownloader](https://github.com/SteamRE/DepotDownloader). For that you need a Steam
+account that owns the game. Use this command:
+
+```sh
+depotdownloader -app 413150 -depot 413152 -manifest 2618652301291810021 -username <user> -dir ~/StardewValley-1.6.15
+```
+
+build.py doesn't look in that folder by itself, so pass it:
+`python3 build.py --game ~/StardewValley-1.6.15/Contents/MacOS`.
+
 ## Building
 
 Clone the repository (to a folder whose path has no spaces) and run one command in its folder:
