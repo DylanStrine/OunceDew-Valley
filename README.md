@@ -98,8 +98,7 @@ can't use them. Expect small hitches the first time a mod's feature is used.
 
 ### Tested mods
 
-These are the only mods tested so far, all together. Others may or may not work. (Tested with SMAPI
-4.3.2; not yet tested again since the update to 4.5.2.)
+These are the only mods tested so far, all together. Others may or may not work.
 
 | Mod | Version |
 |---|---|
@@ -127,10 +126,8 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
 |---|---|
 | `vanilla.txt` | Start the game without SMAPI or mods. |
 | `buttons.txt` (containing `position`) | Positional (Xbox-style) buttons: Switch B is the game's A. |
-| `exit_to_home.txt` | When the game quits, return to HOME instead of hbmenu. |
 | `4k.txt` | **Experimental.** Docked, render at your TV's resolution (4K if the console's TV output is set to 4K) instead of 1080p. Everything keeps its usual size, just sharper. Docking and undocking while playing switches between 4K and 1080p. Needs SMAPI (it's done with the included Switch Tweaks mod). |
 | `hz120.txt` | **Experimental.** Run the handheld screen at 120 Hz. The game still runs at 60 frames a second, but each frame shows up a little sooner. Uses more battery. |
-| `no_splash_sound.txt` | No beach sound on the loading screen. |
 | `novrr.txt` | Turn off variable refresh rate (VRR). It's on by default where the system supports it (the handheld screen), so a late frame shows as soon as it's ready instead of waiting for the next refresh. |
 | `cpu_boost.txt` | Keep the faster CPU mode on while you play, not only while loading. Smoother with a big mod pack, but the graphics chip runs slower, and it uses more battery and gets warmer. |
 | `debug_logs.txt` | Detailed logs: slow frames and what caused them, timings, memory and compiling statistics. Off by default; turn it on before reporting a speed problem. |
