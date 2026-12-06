@@ -33,6 +33,7 @@
 #else
 #include "splash_data_default.h"
 #endif
+#include "splash_sound.h"
 #include "xnb.h"
 
 // Unless the header is a picture of your own (SPLASH_PICTURE), the loading screen is water: the
@@ -524,6 +525,7 @@ void splash_start(int smapi)
 {
     g_smapi = smapi;
     g_anim_start = armGetSystemTick();
+    splash_sound_start();
     if (!decode()) {
         fprintf(stderr, "splash: picture didn't decode\n");
         return;
@@ -1054,8 +1056,10 @@ void splash_gl_frame(void *window, int screen_w, int screen_h)
 // this is the frame of the handover, drawn while the game had no window).
 int splash_swap_hook(void)
 {
-    if (!g_anim.running || !g_anim.game_context)
+    if (!g_anim.running || !g_anim.game_context) {
+        splash_sound_fade(); // the game's own frames are on screen
         return 0;
+    }
     u64 now = armGetSystemTick();
     u64 ms = armTicksToNs(now - g_anim.last_swap) / 1000000;
     g_anim.last_swap = now;
@@ -1075,6 +1079,7 @@ int splash_swap_hook(void)
     anim_stop();
     g_anim.game_context = NULL;
     release();
+    splash_sound_fade();
     fprintf(stderr, "splash: handed the window to the game after %d animation frames (%.1f s since start; %d game frames held back)\n",
             frames, armTicksToNs(now - g_anim_start) / 1e9, skipped);
     return 1;

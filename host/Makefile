@@ -32,6 +32,10 @@ SOURCES     := source source-mg
 DEFINES     := -DHOST_APP_MONOGAME -DHOST_APP_STARDEW
 APP_LIBS    := $(MG_LIBS)
 APP_TITLE   := stardew-switch2
+# splash_sound.c, and big_alloc.c's malloc for big blocks
+APP_LDFLAGS := -Wl,--wrap=SDL_OpenAudioDevice \
+               -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
+               -Wl,--wrap=malloc_usable_size -Wl,--wrap=heapGetFreeSize
 else
 TARGET      := dotnet-hello
 BUILD       := build
@@ -57,7 +61,7 @@ CXXFLAGS := $(CFLAGS) -std=gnu++17
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libounce/switch.specs -g $(ARCH) \
             -Wl,--gc-sections -Wl,--eh-frame-hdr -Wl,-Map,$(notdir $*.map) \
-            -Wl,--wrap=__cxa_throw -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=threadCreate
+            -Wl,--wrap=__cxa_throw -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=threadCreate $(APP_LDFLAGS)
 
 # CoreCLR and the native parts of the BCL, linked statically (same set as the STS2 port's
 # platform/switch2/detect.py), in a group because they reference each other.

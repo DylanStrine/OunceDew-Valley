@@ -77,16 +77,13 @@ package-stardew:
 
 # Stage 4: SMAPI, built from its source (work/smapi, tag $(SMAPI_TAG)), with SmapiSwitch (Harmony
 # on the Switch 2) and the launcher's SMAPI mode. Needs the game files in dist (package-stardew).
-SMAPI_TAG ?= 4.3.2
-SMAPI_FLAGS := -c Release --nologo -p:GamePath="$(CURDIR)/dist/switch/stardew" -p:CopyToGameFolder=false
+SMAPI_TAG ?= 4.5.2
+SMAPI_FLAGS := -c Release --nologo -p:GamePath="$(CURDIR)/dist/switch/stardew" -p:CopyToGameFolder=false \
+    -p:LangVersion=preview # SMAPI 4.5 uses C# 14's "field", which the .NET 9 SDK has as a preview
 smapi: smapi-build managed-stardew package-smapi
 
 smapi-source:
-	test -d work/smapi || git clone --depth 1 --branch $(SMAPI_TAG) https://github.com/Pathoschild/SMAPI.git work/smapi
-	# Switch 2 changes to SMAPI (patches/smapi; not the runtime patches in patches/*.patch).
-	cd work/smapi && for p in $(CURDIR)/patches/smapi/*.patch; do \
-		git apply --check "$$p" 2>/dev/null && git apply "$$p" || echo "$$p: already applied or does not apply"; \
-	done
+	sh tools/smapi-source.sh $(SMAPI_TAG)
 
 smapi-build: smapi-source
 	$(DOTNET) build work/smapi/src/SMAPI/SMAPI.csproj $(SMAPI_FLAGS)

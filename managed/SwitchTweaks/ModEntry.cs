@@ -62,6 +62,15 @@ public sealed class ModEntry : Mod
             "ContentPatcher.Framework.PatchManager:UpdateContext",
             "ContentPatcher.Framework.PatchManager:GetPatchesToUpdate",
             "ContentPatcher.Framework.Patches.Patch:UpdateContext",
+            "ContentPatcher.Framework.Patches.IncludePatch:UpdateContext",
+            "ContentPatcher.Framework.PatchManager:Add",
+            "ContentPatcher.Framework.PatchManager:IndexPatch",
+            "ContentPatcher.Framework.PatchLoader:LoadPatches",
+            "ContentPatcher.Framework.PatchLoader:LoadPatch",
+            "ContentPatcher.Framework.PatchLoader:UniquelyNamePatches",
+            "ContentPatcher.Framework.PatchLoader:UnloadPatches",
+            "ContentPatcher.Framework.ScreenManager:LoadContentPacks",
+            "StardewValley.Audio.AudioCueModificationManager:ApplyCueModification",
             "FarmTypeManager.ModEntry+Utility:LoadModConfig",
             "FarmTypeManager.ModEntry+Generation:SpawnTimedSpawns",
             "FarmTypeManager.ModEntry+Utility:LoadFarmData",
@@ -194,6 +203,11 @@ public sealed class ModEntry : Mod
                     try { this.SpreadTenMinute = TenMinuteSpreader.Install(harmony, this.Monitor); }
                     catch (Exception ex) { this.Monitor.Log($"Couldn't set up spreading the ten-minute update: {ex}", LogLevel.Trace); }
                 }
+                if (DisplayModes.Enabled)
+                {
+                    try { DisplayModes.Install(harmony, this.Monitor); }
+                    catch (Exception ex) { this.Monitor.Log($"Couldn't set up 4K mode: {ex}", LogLevel.Warn); }
+                }
                 if (this.Config.LogHitches)
                 {
                     try { MethodTimer.Install("SwitchTweaks.MethodTimer", ModConfig.TimedMethods.Concat(this.Config.ExtraTimedMethods).Distinct(), this.Monitor); }
@@ -206,6 +220,8 @@ public sealed class ModEntry : Mod
         {
             if (this.SpreadTenMinute)
                 TenMinuteSpreader.OnUpdateTicked();
+            if (DisplayModes.Enabled)
+                DisplayModes.OnUpdateTicked();
         };
         helper.Events.GameLoop.DayEnding += (_, _) => TenMinuteSpreader.FlushAll();
         helper.Events.GameLoop.Saving += (_, _) => TenMinuteSpreader.FlushAll();
@@ -253,6 +269,7 @@ public sealed class ModEntry : Mod
         helper.Events.GameLoop.GameLaunched += (_, _) =>
         {
             this.Monitor.Log($"[{BootStamp()}] game launched (all mods ready)", LogLevel.Trace);
+            SpeedCheck.Run(this.Monitor, "before precompiling");
             if (this.Config.PrecompileCode)
                 new Thread(() => { this.Precompile(); this.BootDone = true; }) { IsBackground = true, Name = "SwitchTweaks precompile", Priority = ThreadPriority.Lowest }.Start();
             else
@@ -260,6 +277,9 @@ public sealed class ModEntry : Mod
         };
         helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
     }
+
+    /// <summary>Mod assemblies a precompiling thread got stuck on, one name per line (left out from the next start on).</summary>
+    private string SkipFile => Path.Combine(this.Helper.DirectoryPath, "precompile-skip.txt");
 
     private void Precompile()
     {
@@ -272,6 +292,13 @@ public sealed class ModEntry : Mod
             .Concat(assemblies.Where(a => !a.IsDynamic && (string.IsNullOrEmpty(a.Location) || a.Location.Contains("/Mods/")) && a.GetName().Name != "Microsoft.GeneratedCode"))
             .Distinct()
             .ToArray();
+
+        // Leave out mods that use types this game version doesn't have, and mods a worker got stuck
+        // on in an earlier run. Their code is compiled when it's first used, as without precompiling.
+        var skipped = PrecompileSkips.Find(order!, gameAssemblies, this.SkipFile);
+        if (skipped.Count > 0)
+            this.Monitor.Log($"Not precompiling {skipped.Count} of {order.Length} assemblies: {string.Join("; ", skipped.Select(p => $"{p.Key} ({p.Value})"))}", LogLevel.Trace);
+        order = order.Where(a => !skipped.ContainsKey(a!.GetName().Name ?? "")).ToArray();
 
         var timer = Stopwatch.StartNew();
         var methods = new List<MethodBase>();
@@ -326,9 +353,11 @@ public sealed class ModEntry : Mod
         int threads = this.Config.PrecompileThreads > 0 ? this.Config.PrecompileThreads : Math.Clamp(cores.Count - 3, 1, 3);
         int next = 0, compiled = 0, failed = 0;
         var workers = new Thread[threads];
+        var current = new MethodBase?[threads]; // what each worker is on, for the log if one gets stuck
         for (int i = 0; i < threads; i++)
         {
             int? core = i < cores.Count ? cores[i] : null;
+            int worker = i;
             workers[i] = new Thread(() =>
             {
                 if (core.HasValue)
@@ -346,6 +375,7 @@ public sealed class ModEntry : Mod
                 {
                     if (index == uiCount)
                         this.Monitor.Log($"[{BootStamp(false)}] menu and UI code ({uiCount} methods) handed out after {timer.Elapsed.TotalSeconds:0.0} s; now the rest.", LogLevel.Trace);
+                    Volatile.Write(ref current[worker], methods[index]);
                     try
                     {
                         RuntimeHelpers.PrepareMethod(methods[index].MethodHandle);
@@ -356,12 +386,33 @@ public sealed class ModEntry : Mod
                         Interlocked.Increment(ref failed);
                     }
                 }
+                Volatile.Write(ref current[worker], null);
             })
             { IsBackground = true, Name = $"SwitchTweaks precompile {i + 1}", Priority = ThreadPriority.Lowest };
             workers[i].Start();
         }
-        foreach (Thread worker in workers)
-            worker.Join();
+        // With a big mod pack a worker got stuck for good on one method, which kept the CPU boost
+        // (and so a slower GPU) on. If nothing has moved for 20 s, log where they are and go on.
+        int lastDone = -1;
+        long lastMove = Stopwatch.GetTimestamp();
+        while (workers.Any(w => w.IsAlive))
+        {
+            Thread.Sleep(100);
+            int done = Volatile.Read(ref compiled) + Volatile.Read(ref failed);
+            if (done != lastDone)
+            {
+                lastDone = done;
+                lastMove = Stopwatch.GetTimestamp();
+            }
+            else if (Stopwatch.GetTimestamp() - lastMove >= 20 * Stopwatch.Frequency)
+            {
+                string stuck = string.Join(", ", Enumerable.Range(0, threads).Select(i => Volatile.Read(ref current[i])).Where(m => m != null)
+                    .Select(m => $"{m!.DeclaringType?.FullName}:{m.Name} ({m.DeclaringType?.Assembly.GetName().Name})"));
+                this.Monitor.Log($"[{BootStamp(false)}] precompiling is stuck at {done} of {methods.Count} methods; carrying on without it. Stuck on: {stuck}", LogLevel.Warn);
+                PrecompileSkips.Remember(this.SkipFile, Enumerable.Range(0, threads).Select(i => Volatile.Read(ref current[i])?.DeclaringType?.Assembly.GetName().Name), gameAssemblies);
+                return;
+            }
+        }
 
         string spread = "";
         try
@@ -439,7 +490,7 @@ public sealed class ModEntry : Mod
                     this.Monitor.Log(
                         $"hitch {ms:0} ms: update {this.LastUpdateMs:0} ms, draw {this.DrawMs:0} ms, other {Math.Max(0, other):0} ms" +
                         (handlers.totalMs >= 1 ? $"; mod handlers {handlers.totalMs:0} ms (slowest: {handlers.topName} {handlers.topMs:0} ms)" : "") +
-                        (timed.Count > 0 ? "; timed: " + string.Join(", ", timed.Where(t => t.ms >= 1).Take(6).Select(t => $"{t.name} {t.ms:0} ms" + (t.calls > 1 ? $" ({t.calls}x)" : ""))) : "") +
+                        (timed.Count > 0 ? "; timed: " + string.Join(", ", timed.Where(t => t.ms >= 1).Take(ms >= 5000 ? 20 : 6).Select(t => $"{t.name} {t.ms:0} ms" + (t.calls > 1 ? $" ({t.calls}x)" : ""))) : "") +
                         (fileQueries + fileCached > this.LastFileQueries + this.LastFileCached
                             ? $"; file checks: {fileQueries - this.LastFileQueries} on the SD card ({(fileQueryTicks - this.LastFileQueryTicks) * 1000.0 / Stopwatch.Frequency:0} ms), {fileCached - this.LastFileCached} remembered"
                             : "") +
@@ -531,6 +582,9 @@ public sealed class ModEntry : Mod
 
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
+        TitleMusic.OnUpdateTicked(this.Monitor);
+        if (!StardewModdingAPI.Context.IsWorldReady)
+            SpeedCheck.RunIfDue(this.Monitor, this.BootDone ? "title, precompiling over" : "title, precompiling");
         bool want = !this.BootDone || StardewValley.Game1.gameMode == StardewValley.Game1.loadingMode;
         if (want == this.Boosted)
             return;

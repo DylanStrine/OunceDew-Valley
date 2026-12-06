@@ -12,7 +12,7 @@ The README covers building, installing and playing. This file has the rest: how 
 | Launcher | `managed/StardewLauncher` | Sets up paths and starts SMAPI, or the plain game. |
 | SmapiSwitch | `managed/SmapiSwitch` | Makes Harmony (MonoMod) work on .NET 9 and with kaiHEN's code memory. |
 | SwitchTweaks | `managed/SwitchTweaks` (a SMAPI mod) | Console-specific adjustments; see [Mods](#mods). |
-| SMAPI 4.3.2 | Built from source (`work/smapi`, tag 4.3.2) with `patches/smapi/switch2.patch` | The mod loader. |
+| SMAPI 4.5.2 | Built from source (`work/smapi`, tag 4.5.2) with `patches/smapi/switch2.patch` | The mod loader. |
 | MonoGame | The game's own `MonoGame.Framework.dll` (3.8.0.1641) | The game's framework. The stage-2 test app uses the same version from NuGet. |
 | Stardew Valley | **Your** macOS install | Copied into `dist/` by `make package-stardew`; never part of this repo. |
 
@@ -62,6 +62,14 @@ copy of the game**, read when you build or when the app starts:
   sprites came from (`splash: water tile from summer_beach.xnb ...`). If those files can't be
   read, the screen falls back to the plain background.
 
+The waves you hear are the beach's own sound (the `ocean` cue), also read from your copy of the
+game: `host/source-mg/xact.c` finds it through `Content/XACT/Sound Bank.xsb` and reads only that
+sound (1.3 MB) from `Wave Bank.xwb`. `splash_sound.c` loops it on a thread of its own and fades
+it out once the game has the screen. Until the game opens its sound, the waves have an audio
+output of their own; that one is closed first, and from then on they're mixed into the game's
+output. native.log shows both, and when the game itself was first audible (`mg: the game's ...`).
+`no_splash_sound.txt` turns the waves off.
+
 ### Changing the loading screen
 
 `tools/make_splash.py` makes `host/source-mg/splash_data.h` (the status texts, a background,
@@ -87,10 +95,22 @@ python3 tools/make_splash.py --none host/source-mg/splash_data.h --gradient 00a2
 The script needs Pillow (`pip3 install pillow`). Pictures in `host/icons/` (`*.png`, `*.jpg`) and
 `splash_data.h` are in `.gitignore`, so art you don't own never gets committed.
 
+## Memory for big blocks
+
+`host/source-mg/big_alloc.c` hands out blocks of 4 MiB and up: the .NET heap's segments and the
+graphics driver's 16 MiB pieces. libounce's malloc can fit only one such piece in each 32 MiB of
+heap, so with a big mod pack the driver ran out (wrong textures) with 1.5 GiB still free. Lines in
+`native.log` that start with `memory:` show what is in use; `REFUSED` means it really ran out.
+
 ## SwitchTweaks
 
 Installed by `make smapi` into `Mods/SwitchTweaks`. It:
 
+- **Leaves outdated mods out of precompiling.** Mods that use game types this version doesn't have,
+  and mods precompiling got stuck on before (`Mods/SwitchTweaks/precompile-skip.txt`), are compiled
+  as they run instead.
+- **Title music after unmuting.** The game drops a track it reaches while muted; the title screen's
+  track is asked for again once the volume is up.
 - **Streams mod music.** Music and ambient cues that mods add through `Data/AudioChanges` are
   switched to streaming. Otherwise each one is decoded whole into memory at startup, and again
   every time Content Patcher touches that asset. Sound effects are left alone.
@@ -134,6 +154,33 @@ Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
 | `no_dialogue_preload.txt` | Don't load every NPC's dialogue at the start of each day. |
 | `no_menu_warmup.txt` | Don't set up a game menu in the background at the start of the first day. |
 | `no_file_check_cache.txt` | Ask the SD card every time a content pack checks whether a file exists, instead of remembering. |
+
+## Display modes
+
+The display switches in the README (`4k.txt`, `hz120.txt`, `novrr.txt`) use libounce's
+window API:
+
+- **4K docked:** the host (`host/source-mg/mg_sdl.c`) creates the window at the TV's default
+  resolution (`appletGetDefaultDisplayResolution`) when docked, and reports that size to the
+  game, including through `SDL_GetDesktopDisplayMode`/`SDL_GetCurrentDisplayMode`. In handheld
+  mode it stays at 1920x1080. When the operation mode changes, it resizes the window and
+  sends the game a window-size event. Switch Tweaks (`DisplayModes.cs`) then has the game
+  apply the new back-buffer size, and scales `Game1.zoomModifier` by the screen height / 1080 in
+  `Game1.SetWindowSize`, so the zoom and UI scale options mean the same at 4K as at 1080p.
+  Without Switch Tweaks (or with `vanilla.txt`) the switch is ignored. Stardew's art is pixel
+  art at whole-number scales, so 4K mostly makes in-between zoom levels and text sharper, at
+  four times the pixels per frame.
+- **120 Hz:** `nwindowSetFrameRates(120, 60, vrr)` asks VI2 for 120 Hz. The game's logic and
+  drawing run at a fixed 60 per second (MonoGame's fixed time step), so it still makes 60
+  frames; at 120 Hz each one waits at most about 8 ms for the screen instead of about 17 ms.
+  It's applied again after the game sets its vsync, since a swap interval withdraws it.
+- **VRR:** libounce requests VRR for the window by default; VI2 uses it where the system
+  allows and the display supports it (the handheld screen). `novrr.txt` declines it
+  (`nwindowSetVrr(false)`).
+
+native.log shows the result: `mg: display options: ...` at start, `mg: display now 60 Hz, VRR
+active (handheld)` whenever the refresh rate or VRR state changes, and `mg: docked: screen ...`
+when 4K mode resizes the screen.
 
 ## Prebuilt runtime
 

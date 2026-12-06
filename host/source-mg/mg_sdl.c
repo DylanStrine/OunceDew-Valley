@@ -32,6 +32,9 @@
 
 // splash.c
 void splash_stop(void);
+#ifdef HOST_APP_STARDEW
+#include "splash_sound.h"
+#endif
 void splash_gl_frame(void *window, int screen_w, int screen_h);
 void splash_window_frame(void *window, int screen_w, int screen_h);
 void splash_before_context(void);
@@ -116,13 +119,88 @@ void mg_game_size(int *w, int *h)
     *h = g_game_h > 0 ? g_game_h : g_screen_h;
 }
 
+// ---- Display modes (opt-in switch files in sdmc:/switch/stardew/) ----
+//
+// 4k.txt: docked, render at the TV's own resolution (3840x2160 on a 4K TV, as set in the
+//   console's TV settings) instead of 1920x1080. The game's back buffer follows the screen, and
+//   SwitchTweaks doubles the zoom and UI scale so everything keeps its size. Docking and
+//   undocking while playing resizes the screen. Needs SMAPI with SwitchTweaks (ignored with
+//   vanilla.txt or without the mod), since the game itself doesn't follow the resize.
+// hz120.txt: in handheld mode, run the screen at 120 Hz. The game still makes 60 frames a
+//   second (its logic is fixed at 60), but each one shows up to 8 ms sooner.
+// novrr.txt: decline variable refresh rate. VRR is requested by default; the system uses it
+//   on the handheld screen, so a late frame shows when ready instead of waiting a refresh.
+#include <sys/stat.h>
+static int file_exists(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static int g_opt_4k = -1, g_opt_120hz, g_opt_novrr;
+
+static void read_display_options(void)
+{
+    if (g_opt_4k >= 0)
+        return;
+    g_opt_4k = file_exists("sdmc:/switch/stardew/4k.txt") && !file_exists("sdmc:/switch/stardew/vanilla.txt") &&
+               file_exists("sdmc:/switch/stardew/Mods/SwitchTweaks/SwitchTweaks.dll");
+    g_opt_120hz = file_exists("sdmc:/switch/stardew/hz120.txt");
+    g_opt_novrr = file_exists("sdmc:/switch/stardew/novrr.txt");
+    if (file_exists("sdmc:/switch/stardew/4k.txt") && !g_opt_4k)
+        fprintf(stderr, "mg: 4k.txt ignored: it needs SMAPI with the SwitchTweaks mod (and no vanilla.txt)\n");
+    fprintf(stderr, "mg: display options: 4K docked %s, 120 Hz %s, VRR %s\n", g_opt_4k ? "on" : "off",
+            g_opt_120hz ? "on" : "off", g_opt_novrr ? "declined" : "allowed");
+}
+
+static int g_desktop_w = 1920, g_desktop_h = 1080; // SDL's display mode
+
+// The screen size for the current operation mode.
+static void screen_size_for_mode(int *w, int *h)
+{
+    *w = g_desktop_w;
+    *h = g_desktop_h;
+    if (g_opt_4k > 0 && appletGetOperationMode() == AppletOperationMode_Console) {
+        s32 dw = 0, dh = 0;
+        if (R_SUCCEEDED(appletGetDefaultDisplayResolution(&dw, &dh)) && dw > *w && dh > *h) {
+            *w = dw;
+            *h = dh;
+        }
+    }
+}
+
 static void read_screen_size(void)
 {
+    read_display_options();
     MgDisplayMode mode;
     if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
-        g_screen_w = mode.w;
-        g_screen_h = mode.h;
+        g_desktop_w = mode.w;
+        g_desktop_h = mode.h;
     }
+    screen_size_for_mode(&g_screen_w, &g_screen_h);
+}
+
+// MonoGame reads the display mode for its fullscreen size: report the screen's.
+extern int SDL_GetCurrentDisplayMode(int display, MgDisplayMode *mode);
+
+static int mg_SDL_GetDesktopDisplayMode(int display, MgDisplayMode *mode)
+{
+    int result = SDL_GetDesktopDisplayMode(display, mode);
+    if (result == 0 && mode && g_opt_4k > 0) {
+        mode->w = g_screen_w;
+        mode->h = g_screen_h;
+    }
+    return result;
+}
+
+static int mg_SDL_GetCurrentDisplayMode(int display, MgDisplayMode *mode)
+{
+    int result = SDL_GetCurrentDisplayMode(display, mode);
+    if (result == 0 && mode && g_opt_4k > 0) {
+        mode->w = g_screen_w;
+        mode->h = g_screen_h;
+    }
+    return result;
 }
 
 static void native_window_to_screen_size(void)
@@ -224,6 +302,98 @@ static void mg_SDL_GetWindowSize(void *window, int *w, int *h)
         return;
     }
     SDL_GetWindowSize(window, w, h);
+}
+
+// Refresh rate and VRR for the window (libounce's per-refresh-rate frame rates). The game's
+// vsync setting (SDL_GL_SetSwapInterval -> eglSwapInterval) sets a plain swap interval, which
+// withdraws them, so this runs again after it.
+static void apply_refresh_policy(void)
+{
+    NWindow *nw = nwindowGetDefault();
+    Result rc = 0;
+    if (g_opt_120hz)
+        rc = nwindowSetFrameRates(nw, 120, 60, !g_opt_novrr);
+    else if (g_opt_novrr)
+        rc = nwindowSetVrr(nw, false);
+    if (R_FAILED(rc))
+        fprintf(stderr, "mg: refresh-rate request failed: 0x%x\n", rc);
+}
+
+extern int SDL_GL_SetSwapInterval(int interval);
+
+static int mg_SDL_GL_SetSwapInterval(int interval)
+{
+    int result = SDL_GL_SetSwapInterval(interval);
+    apply_refresh_policy();
+    return result;
+}
+
+// Logs the display's refresh rate and VRR state when they change (checked every 2 s).
+static void watch_refresh_rate(void)
+{
+    static u64 last_check;
+    static u32 logged_hz;
+    static int logged_vrr = -1;
+    u64 now = armGetSystemTick();
+    if (last_check && armTicksToNs(now - last_check) < 2000000000ULL)
+        return;
+    last_check = now;
+    Vi2Display *display = NULL;
+    u32 hz = 0;
+    bool vrr = false;
+    if (R_FAILED(nwindowGetVi2Display(nwindowGetDefault(), &display)) || !display ||
+        R_FAILED(vi2QueryDisplayRefreshRate(display, &hz, &vrr)))
+        return;
+    if (hz != logged_hz || (int)vrr != logged_vrr) {
+        fprintf(stderr, "mg: display now %u Hz, VRR %s (%s)\n", hz, vrr ? "active" : "inactive",
+                appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
+        logged_hz = hz;
+        logged_vrr = vrr;
+    }
+}
+
+extern int SDL_PushEvent(void *event);
+extern unsigned int SDL_GetWindowID(void *window);
+extern unsigned int SDL_GetTicks(void);
+
+// 4K mode: when the console is docked or undocked, move the screen to the new mode's size and
+// tell the game (a window-size event; SwitchTweaks then has the game apply it). The new default
+// resolution can become readable a little after the operation-mode change, so it's rechecked
+// for a few seconds.
+static void follow_operation_mode(void *window)
+{
+    static int last_mode = -1, recheck;
+    int mode = (int)appletGetOperationMode();
+    if (mode != last_mode) {
+        if (last_mode >= 0)
+            recheck = 6 * 60;
+        last_mode = mode;
+    }
+    if (recheck <= 0 || recheck-- % 30)
+        return;
+    int w, h;
+    screen_size_for_mode(&w, &h);
+    if (w == g_screen_w && h == g_screen_h)
+        return;
+    fprintf(stderr, "mg: %s: screen %dx%d -> %dx%d\n", mode == AppletOperationMode_Console ? "docked" : "undocked",
+            g_screen_w, g_screen_h, w, h);
+    g_screen_w = w;
+    g_screen_h = h;
+    SDL_SetWindowSize(window, w, h);
+    native_window_to_screen_size();
+    if (g_desktop_fullscreen) {
+        g_game_w = w;
+        g_game_h = h;
+    }
+    unsigned int words[16] = {0};
+    words[0] = 0x200;            // SDL_WINDOWEVENT
+    words[1] = SDL_GetTicks();
+    words[2] = SDL_GetWindowID(window);
+    ((unsigned char *)words)[12] = 6; // SDL_WINDOWEVENT_SIZE_CHANGED
+    words[4] = (unsigned int)g_game_w;
+    words[5] = (unsigned int)g_game_h;
+    SDL_PushEvent(words);
+    log_sizes(window, "screen resized");
 }
 
 // GL, loaded once a context exists.
@@ -355,13 +525,24 @@ static void mg_SDL_GL_SwapWindow(void *window)
         mg_input_frame();
         return;
     }
+    if (g_opt_4k > 0)
+        follow_operation_mode(window);
     scale_to_screen();
     SDL_GL_SwapWindow(window);
+    static int policy_applied;
+    if (!policy_applied) { // the window's layer is open by now
+        apply_refresh_policy();
+        policy_applied = 1;
+    }
+    watch_refresh_rate();
     mg_input_frame();
 }
 
 static void *mg_SDL_GL_CreateContext(void *window)
 {
+#ifdef HOST_APP_STARDEW
+    splash_sound_yield(); // MonoGame opens its sound soon after this
+#endif
     ask_for_compatibility_profile();
     splash_before_context(); // the loading animation lets go of the window for a moment
     void *context = SDL_GL_CreateContext(window);
@@ -665,5 +846,8 @@ const MgSymbol mg_sdl_wrappers[] = {
     {"SDL_GetWindowFlags", (void *)mg_SDL_GetWindowFlags},
     {"SDL_WarpMouseInWindow", (void *)mg_SDL_WarpMouseInWindow},
     {"SDL_GetModState", (void *)mg_SDL_GetModState},
+    {"SDL_GL_SetSwapInterval", (void *)mg_SDL_GL_SetSwapInterval},
+    {"SDL_GetDesktopDisplayMode", (void *)mg_SDL_GetDesktopDisplayMode},
+    {"SDL_GetCurrentDisplayMode", (void *)mg_SDL_GetCurrentDisplayMode},
     {0, 0},
 };

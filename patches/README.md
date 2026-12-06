@@ -87,6 +87,6 @@ images. Images with x64 native or ReadyToRun code are still refused by the image
 ## smapi/
 
 Not runtime patches: `make smapi-source` applies `patches/smapi/*.patch` to the SMAPI
-checkout in `work/smapi` (tag 4.3.2). `switch2.patch` makes SMAPI use rooted paths for the
+checkout in `work/smapi` (tag 4.5.2; an older checkout there is kept as `work/smapi-<version>`). `switch2.patch` makes SMAPI use rooted paths for the
 game folder, and decode mod PNGs with the managed StbImageSharp inside the game's MonoGame
 (there is no native SkiaSharp on the console), timing the decoding in native.log.

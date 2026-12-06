@@ -41,7 +41,7 @@ cat > "$INTERNAL/config.user.json" <<'JSON'
     "CheckContentIntegrity": false,
     "DeveloperMode": false,
     "ListenForConsoleInput": false,
-    "ConsoleColors": { "UseScheme": "None" }
+    "ConsoleColorScheme": "None"
 }
 JSON
 cp "$ROOT/managed/SmapiSwitch/bin/Release/net9.0/SmapiSwitch.dll" "$INTERNAL/"

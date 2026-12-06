@@ -85,6 +85,7 @@ static void boot_mark(const char *stage)
 extern "C" void __attribute__((noreturn)) __libnx_exit(int rc);
 extern "C" void splash_start(int smapi);
 extern "C" void splash_stop(void);
+extern "C" void splash_sound_stop(void);
 extern "C" Waiter exit_hook_waiter(void);
 extern "C" int exit_hook_code(void);
 extern "C" void exit_hook_pause_threads(void);
@@ -417,6 +418,7 @@ int main(int argc, char *argv[])
     }
 #ifdef HOST_APP_STARDEW
     splash_stop(); // if the game never made its window
+    splash_sound_stop();
     switch2host_cpu_boost(0);
 #endif
     printf("done, result %d\n", g_result);

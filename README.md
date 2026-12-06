@@ -1,6 +1,6 @@
 # Ouncedew-Valley
 
-Run the PC (macOS) release of **Stardew Valley 1.6** with **SMAPI 4.3.2** and mods on a
+Run the PC (macOS) release of **Stardew Valley 1.6** with **SMAPI 4.5.2** and mods on a
 **Nintendo Switch 2**, as kaiHEN homebrew. No emulation: the game's own .NET code runs on a
 patched CoreCLR 9 (the Switch 2 runtime from
 [ounce-the-spire-2](https://github.com/asuasu/ounce-the-spire-2)).
@@ -98,7 +98,8 @@ can't use them. Expect small hitches the first time a mod's feature is used.
 
 ### Tested mods
 
-These are the only mods tested so far, all together. Others may or may not work.
+These are the only mods tested so far, all together. Others may or may not work. (Tested with SMAPI
+4.3.2; not yet tested again since the update to 4.5.2.)
 
 | Mod | Version |
 |---|---|
@@ -108,7 +109,7 @@ These are the only mods tested so far, all together. Others may or may not work.
 | Custom Companions | 5.1.0 |
 | Stardew Valley Expanded (SMAPI component, Content Patcher pack and FTM pack) | 1.15.11 |
 | Ridgeside Village (SMAPI component, Content Patcher, Custom Companions and FTM packs) | 2.5.17 |
-| Console Commands and Save Backup (come with SMAPI) | 4.3.2 |
+| Console Commands and Save Backup (come with SMAPI) | 4.5.2 |
 | Switch Tweaks (included, installed by `make smapi`) | 1.0.0 |
 
 ## Controls
@@ -127,6 +128,10 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
 | `vanilla.txt` | Start the game without SMAPI or mods. |
 | `buttons.txt` (containing `position`) | Positional (Xbox-style) buttons: Switch B is the game's A. |
 | `exit_to_home.txt` | When the game quits, return to HOME instead of hbmenu. |
+| `4k.txt` | **Experimental.** Docked, render at your TV's resolution (4K if the console's TV output is set to 4K) instead of 1080p. Everything keeps its usual size, just sharper. Docking and undocking while playing switches between 4K and 1080p. Needs SMAPI (it's done with the included Switch Tweaks mod). |
+| `hz120.txt` | **Experimental.** Run the handheld screen at 120 Hz. The game still runs at 60 frames a second, but each frame shows up a little sooner. Uses more battery. |
+| `no_splash_sound.txt` | No beach sound on the loading screen. |
+| `novrr.txt` | Turn off variable refresh rate (VRR). It's on by default where the system supports it (the handheld screen), so a late frame shows as soon as it's ready instead of waiting for the next refresh. |
 
 ## Logs
 

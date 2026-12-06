@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+//
+// A home for big memory blocks (4 MiB and up): the GC's heap segments (128/256 MiB) and the graphics
+// driver's memory (16 MiB pieces, which hold the textures).
+//
+// libounce's malloc (mimalloc) keeps the heap in 32 MiB chunks. A block of 4 to 32 MiB can't cross
+// from one chunk into the next, and a bigger one only starts in an empty chunk. The driver's pieces
+// are a little over 16 MiB, so each chunk holds one and can't hold a second: with a big mod pack the
+// driver was refused memory (textures came out wrong) while 1.5 GiB was free.
+//
+// Here big blocks come out of a few large extents, packed side by side in 64 KiB pages. The extents
+// come from malloc as they are needed, and an empty one goes back. If there's no room for an extent,
+// malloc gets the request as before. The linker sends malloc, free, realloc, malloc_usable_size and
+// heapGetFreeSize here (--wrap, host/Makefile).
+
+#if defined(HOST_APP_STARDEW) || defined(BIG_ALLOC_TEST)
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+
+#ifdef BIG_ALLOC_TEST
+#include <pthread.h>
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK() pthread_mutex_lock(&g_lock)
+#define UNLOCK() pthread_mutex_unlock(&g_lock)
+#else
+#include <switch.h>
+static Mutex g_lock;
+#define LOCK() mutexLock(&g_lock)
+#define UNLOCK() mutexUnlock(&g_lock)
+#endif
+
+#define PAGE 0x10000ul
+#define CHUNK (32ul << 20)          // mimalloc's
+#define BIG_MIN (4ul << 20)
+#define SEGMENT_MIN (64ul << 20)    // from here on it's the GC (for the log)
+#define EXTENT (1ul << 30)
+#define EXTENT_SMALL (256ul << 20)
+#define ROOMY (3ul << 30)           // with less than this free, extents are only as big as needed
+#define MAX_EXTENTS 128
+#define MAX_BLOCKS 2048
+
+void *__real_malloc(size_t size);
+void __real_free(void *p);
+void *__real_realloc(void *p, size_t size);
+size_t __real_malloc_usable_size(void *p);
+uint64_t __real_heapGetFreeSize(void);
+
+typedef struct { uintptr_t start, end; void *allocation; size_t used; } Extent;
+typedef struct { uintptr_t start, end; } Block; // sorted by address, over all extents
+
+static Extent g_extents[MAX_EXTENTS];
+static Block g_blocks[MAX_BLOCKS];
+static int g_extent_count, g_block_count;
+static uintptr_t g_low = UINTPTR_MAX, g_high; // everything here is in between (only ever grows)
+static size_t g_segments, g_segment_bytes, g_other, g_other_bytes, g_extent_bytes, g_refused;
+
+// Best fit in the extents: the smallest gap that holds it, so segments freed by the GC stay whole.
+static uintptr_t place(size_t size)
+{
+    uintptr_t best = 0;
+    size_t best_gap = SIZE_MAX;
+    int best_extent = -1;
+    for (int e = 0; e < g_extent_count; e++) {
+        Extent *x = &g_extents[e];
+        if (x->end - x->start - x->used < size)
+            continue;
+        uintptr_t at = x->start;
+        for (int b = 0; b <= g_block_count; b++) {
+            if (b < g_block_count && g_blocks[b].start < x->start)
+                continue;
+            int last = b == g_block_count || g_blocks[b].start >= x->end;
+            uintptr_t next = last ? x->end : g_blocks[b].start;
+            size_t gap = next - at;
+            if (gap >= size && gap < best_gap) {
+                best = at;
+                best_gap = gap;
+                best_extent = e;
+            }
+            if (last)
+                break;
+            at = g_blocks[b].end;
+        }
+    }
+    if (!best)
+        return 0;
+    int i = g_block_count;
+    while (i > 0 && g_blocks[i - 1].start > best)
+        i--;
+    memmove(&g_blocks[i + 1], &g_blocks[i], (size_t)(g_block_count - i) * sizeof *g_blocks);
+    g_blocks[i].start = best;
+    g_blocks[i].end = best + size;
+    g_block_count++;
+    g_extents[best_extent].used += size;
+    return best;
+}
+
+static int add_extent(size_t size)
+{
+    if (g_extent_count == MAX_EXTENTS)
+        return 0;
+    // Whole chunks, less the page mimalloc puts in front and one to align with.
+    size_t need = (size + 2 * PAGE + CHUNK - 1) & ~(CHUNK - 1);
+    size_t want = __real_heapGetFreeSize() >= ROOMY ? EXTENT : EXTENT_SMALL;
+    for (;; want /= 2) {
+        if (want < need)
+            want = need;
+        size_t bytes = want - PAGE;
+        void *allocation = __real_malloc(bytes);
+        if (allocation) {
+            Extent *x = &g_extents[g_extent_count++];
+            x->allocation = allocation;
+            x->start = ((uintptr_t)allocation + PAGE - 1) & ~(PAGE - 1);
+            x->end = ((uintptr_t)allocation + bytes) & ~(PAGE - 1);
+            x->used = 0;
+            g_extent_bytes += x->end - x->start;
+            if (x->start < g_low) __atomic_store_n(&g_low, x->start, __ATOMIC_RELEASE);
+            if (x->end > g_high) __atomic_store_n(&g_high, x->end, __ATOMIC_RELEASE);
+            return 1;
+        }
+        if (want == need)
+            return 0;
+    }
+}
+
+static void report(const char *what, size_t size, size_t segments, size_t segment_bytes, size_t other, size_t other_bytes, size_t extent_bytes)
+{
+    fprintf(stderr, "memory: %s %zu MiB; GC segments %zu (%zu MiB), other big blocks %zu (%zu MiB), set aside %zu MiB, free elsewhere %zu MiB\n",
+            what, size >> 20, segments, segment_bytes >> 20, other, other_bytes >> 20, extent_bytes >> 20, (size_t)(__real_heapGetFreeSize() >> 20));
+}
+
+void *__wrap_malloc(size_t size)
+{
+    if (size < BIG_MIN || size > SIZE_MAX / 2)
+        return __real_malloc(size);
+    size_t pages = (size + PAGE - 1) & ~(PAGE - 1);
+    LOCK();
+    uintptr_t at = 0;
+    if (g_block_count < MAX_BLOCKS) {
+        at = place(pages);
+        if (!at && add_extent(pages))
+            at = place(pages);
+    }
+    if (at && pages >= SEGMENT_MIN) { g_segments++; g_segment_bytes += pages; }
+    else if (at) { g_other++; g_other_bytes += pages; }
+    size_t s = g_segments, sb = g_segment_bytes, o = g_other, ob = g_other_bytes, eb = g_extent_bytes;
+    UNLOCK();
+    if (at) {
+        if (pages >= SEGMENT_MIN)
+            report("new", size, s, sb, o, ob, eb);
+        return (void *)at;
+    }
+    void *p = __real_malloc(size);
+    if (!p) {
+        size_t n = __atomic_add_fetch(&g_refused, 1, __ATOMIC_RELAXED);
+        if (n <= 20 || n % 100 == 0)
+            report("REFUSED", size, s, sb, o, ob, eb);
+    }
+    return p;
+}
+
+// The block at p, or -1. Call with the lock held.
+static int find(void *p)
+{
+    int low = 0, high = g_block_count - 1;
+    while (low <= high) {
+        int mid = (low + high) / 2;
+        if (g_blocks[mid].start == (uintptr_t)p)
+            return mid;
+        if (g_blocks[mid].start < (uintptr_t)p)
+            low = mid + 1;
+        else
+            high = mid - 1;
+    }
+    return -1;
+}
+
+// Cheap test for nearly every pointer: ours start on a 64 KiB page, inside the range.
+static inline int maybe_ours(void *p)
+{
+    return p && !((uintptr_t)p & (PAGE - 1)) && (uintptr_t)p >= __atomic_load_n(&g_low, __ATOMIC_ACQUIRE) &&
+           (uintptr_t)p < __atomic_load_n(&g_high, __ATOMIC_ACQUIRE);
+}
+
+static size_t size_of(void *p)
+{
+    size_t size = 0;
+    LOCK();
+    int i = find(p);
+    if (i >= 0)
+        size = g_blocks[i].end - g_blocks[i].start;
+    UNLOCK();
+    return size;
+}
+
+void __wrap_free(void *p)
+{
+    if (!maybe_ours(p)) {
+        __real_free(p);
+        return;
+    }
+    LOCK();
+    int i = find(p);
+    if (i < 0) {
+        UNLOCK();
+        __real_free(p);
+        return;
+    }
+    size_t size = g_blocks[i].end - g_blocks[i].start;
+    g_block_count--;
+    memmove(&g_blocks[i], &g_blocks[i + 1], (size_t)(g_block_count - i) * sizeof *g_blocks);
+    if (size >= SEGMENT_MIN) { g_segments--; g_segment_bytes -= size; }
+    else { g_other--; g_other_bytes -= size; }
+    void *empty = NULL;
+    for (int e = 0; e < g_extent_count; e++) {
+        Extent *x = &g_extents[e];
+        if ((uintptr_t)p < x->start || (uintptr_t)p >= x->end)
+            continue;
+        x->used -= size;
+        if (!x->used) {
+            empty = x->allocation;
+            g_extent_bytes -= x->end - x->start;
+            *x = g_extents[--g_extent_count];
+        }
+        break;
+    }
+    size_t s = g_segments, sb = g_segment_bytes, o = g_other, ob = g_other_bytes, eb = g_extent_bytes;
+    UNLOCK();
+    if (empty)
+        __real_free(empty);
+    if (size >= SEGMENT_MIN)
+        report("freed", size, s, sb, o, ob, eb);
+}
+
+void *__wrap_realloc(void *p, size_t size)
+{
+    size_t old = maybe_ours(p) ? size_of(p) : 0;
+    if (!old)
+        return __real_realloc(p, size);
+    if (size && size <= old && size > old / 2)
+        return p;
+    void *moved = __wrap_malloc(size ? size : 1);
+    if (moved) {
+        memcpy(moved, p, size < old ? size : old);
+        __wrap_free(p);
+    }
+    return moved;
+}
+
+size_t __wrap_malloc_usable_size(void *p)
+{
+    size_t size = maybe_ours(p) ? size_of(p) : 0;
+    return size ? size : __real_malloc_usable_size(p);
+}
+
+// The graphics driver plans with this, so count the room in the extents too.
+uint64_t __wrap_heapGetFreeSize(void)
+{
+    LOCK();
+    size_t room = g_extent_bytes - g_segment_bytes - g_other_bytes;
+    UNLOCK();
+    return __real_heapGetFreeSize() + room;
+}
+
+#endif

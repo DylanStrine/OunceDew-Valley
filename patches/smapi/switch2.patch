@@ -1,5 +1,5 @@
 diff --git a/src/SMAPI/Constants.cs b/src/SMAPI/Constants.cs
-index 15977de..7516feb 100644
+index 89012a1..f9d1fa6 100644
 --- a/src/SMAPI/Constants.cs
 +++ b/src/SMAPI/Constants.cs
 @@ -31,7 +31,10 @@ internal static class EarlyConstants
@@ -104,10 +104,10 @@ index 281d991..e120ef7 100644
              catch (Exception ex)
              {
 diff --git a/src/SMAPI/Framework/ContentManagers/ModContentManager.cs b/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
-index f11ce96..45e4ca2 100644
+index 503fd98..2036b53 100644
 --- a/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
 +++ b/src/SMAPI/Framework/ContentManagers/ModContentManager.cs
-@@ -6,6 +6,7 @@ using System.Globalization;
+@@ -5,6 +5,7 @@ using System.Globalization;
  using System.IO;
  using System.Linq;
  using System.Runtime.CompilerServices;
@@ -115,7 +115,7 @@ index f11ce96..45e4ca2 100644
  using BmFont;
  using Microsoft.Xna.Framework;
  using Microsoft.Xna.Framework.Content;
-@@ -98,6 +99,7 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -100,6 +101,7 @@ internal sealed class ModContentManager : BaseContentManager
          // get local asset
          assetName = this.ResolveAssetName(assetName);
          T asset;
@@ -123,7 +123,7 @@ index f11ce96..45e4ca2 100644
          try
          {
              // get file
-@@ -124,6 +126,10 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -126,6 +128,10 @@ internal sealed class ModContentManager : BaseContentManager
              this.ThrowLoadError(assetName, ContentLoadErrorType.Other, "an unexpected error occurred.", ex);
              return default;
          }
@@ -134,7 +134,7 @@ index f11ce96..45e4ca2 100644
  
          // track & return asset
          this.TrackAsset(assetName, asset, useCache: false);
-@@ -175,7 +181,9 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -177,7 +183,9 @@ internal sealed class ModContentManager : BaseContentManager
      {
          this.AssertValidType<T>(assetName, file, typeof(XmlSource));
  
@@ -144,7 +144,7 @@ index f11ce96..45e4ca2 100644
          return (T)(object)new XmlSource(source);
      }
  
-@@ -185,8 +193,24 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -187,8 +195,24 @@ internal sealed class ModContentManager : BaseContentManager
      /// <param name="file">The file to load.</param>
      private T LoadDataFile<T>(IAssetName assetName, FileInfo file)
      {
@@ -171,7 +171,7 @@ index f11ce96..45e4ca2 100644
  
          return asset;
      }
-@@ -212,6 +236,14 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -214,6 +238,14 @@ internal sealed class ModContentManager : BaseContentManager
          }
      }
  
@@ -186,7 +186,7 @@ index f11ce96..45e4ca2 100644
      /// <summary>Load the raw image data from a file on disk.</summary>
      /// <param name="file">The file whose data to load.</param>
      /// <param name="forRawData">Whether the data is being loaded for an <see cref="IRawTextureData"/> (true) or <see cref="Texture2D"/> (false) instance.</param>
-@@ -220,35 +252,58 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -222,35 +254,58 @@ internal sealed class ModContentManager : BaseContentManager
      [SuppressMessage("Style", "IDE0060:Remove unused parameter", Justification = "The 'forRawData' parameter is only added for mods which may intercept this method.")]
      private IRawTextureData LoadRawImageData(FileInfo file, bool forRawData)
      {
@@ -267,7 +267,7 @@ index f11ce96..45e4ca2 100644
      /// <summary>Load an unpacked image file (<c>.tbin</c> or <c>.tmx</c>).</summary>
      /// <typeparam name="T">The type of asset to load.</typeparam>
      /// <param name="assetName">The asset name relative to the loader root directory.</param>
-@@ -257,8 +312,7 @@ internal sealed class ModContentManager : BaseContentManager
+@@ -259,8 +314,7 @@ internal sealed class ModContentManager : BaseContentManager
      {
          this.AssertValidType<T>(assetName, file, typeof(Map));
  
@@ -678,18 +678,18 @@ index 0000000..4310e35
 +    }
 +}
 diff --git a/src/SMAPI/Framework/SCore.cs b/src/SMAPI/Framework/SCore.cs
-index d3de474..d49348b 100644
+index 036ec76..5580cc1 100644
 --- a/src/SMAPI/Framework/SCore.cs
 +++ b/src/SMAPI/Framework/SCore.cs
-@@ -182,6 +182,7 @@ internal class SCore : IDisposable
-     public SCore(string modsPath, bool writeToConsole, bool? developerMode)
+@@ -185,6 +185,7 @@ internal class SCore : IDisposable
+     public SCore(string modsPath, bool writeToConsole, bool? overrideDeveloperMode)
      {
          SCore.Instance = this;
 +        string constructorStarted = SwitchBootTiming.Stamp();
  
          // init paths
          this.VerifyPath(modsPath);
-@@ -214,6 +215,8 @@ internal class SCore : IDisposable
+@@ -208,6 +209,8 @@ internal class SCore : IDisposable
  
          // log SMAPI/OS info
          this.LogManager.LogIntro(modsPath, this.Settings.GetCustomSettings());
@@ -698,7 +698,7 @@ index d3de474..d49348b 100644
  
          // validate platform
  #if SMAPI_FOR_WINDOWS
-@@ -263,6 +266,7 @@ internal class SCore : IDisposable
+@@ -257,6 +260,7 @@ internal class SCore : IDisposable
              Task.Run(this.LogContentIntegrityIssues);
  
              // override game
@@ -706,7 +706,7 @@ index d3de474..d49348b 100644
              this.Multiplayer = new SMultiplayer(this.Monitor, this.EventManager, this.Toolkit.JsonHelper, this.ModRegistry, this.OnModMessageReceived, this.Settings.LogNetworkTraffic);
              SGame.CreateContentManagerImpl = this.CreateContentManager; // must be static since the game accesses it before the SGame constructor is called
              this.Game = new SGameRunner(
-@@ -288,10 +292,14 @@ internal class SCore : IDisposable
+@@ -282,10 +286,14 @@ internal class SCore : IDisposable
                  onGameExiting: this.OnGameExiting
              );
              GameRunner.instance = this.Game;
@@ -721,7 +721,7 @@ index d3de474..d49348b 100644
  
              // set window titles
              this.UpdateWindowTitles();
-@@ -311,6 +319,7 @@ internal class SCore : IDisposable
+@@ -305,6 +313,7 @@ internal class SCore : IDisposable
          this.UpdateWindowTitles();
  
          // start game
@@ -729,7 +729,7 @@ index d3de474..d49348b 100644
          this.Monitor.Log("Waiting for game to launch...", LogLevel.Debug);
          try
          {
-@@ -416,6 +425,8 @@ internal class SCore : IDisposable
+@@ -410,6 +419,8 @@ internal class SCore : IDisposable
              return;
          }
  
@@ -738,15 +738,24 @@ index d3de474..d49348b 100644
          // init TMX support
          xTile.Format.FormatManager.Instance.RegisterMapFormat(new TMXTile.TMXFormat(Game1.tileSize / Game1.pixelZoom, Game1.tileSize / Game1.pixelZoom, Game1.pixelZoom, Game1.pixelZoom));
  
-@@ -446,6 +457,7 @@ internal class SCore : IDisposable
+@@ -438,6 +449,8 @@ internal class SCore : IDisposable
+             Constants.ApiBlacklistActualPath = Constants.ApiBlacklistPath;
+         }
+ 
++        SwitchBootTiming.Mark(this.Monitor, "mod database and blacklist read");
++
+         // check for malicious loose files
+         this.Monitor.Log("Scanning for malicious files...");
+         {
+@@ -459,6 +472,7 @@ internal class SCore : IDisposable
  
          // load mods
          {
-+            SwitchBootTiming.Mark(this.Monitor, "mod database and blacklist read");
++            SwitchBootTiming.Mark(this.Monitor, "Mods folder checked for malicious files");
              this.Monitor.Log("Loading mod metadata...", LogLevel.Debug);
              ModResolver resolver = new();
  
-@@ -466,6 +478,8 @@ internal class SCore : IDisposable
+@@ -479,6 +493,8 @@ internal class SCore : IDisposable
              // load manifests
              IModMetadata[] mods = resolver.ReadManifests(toolkit, this.ModsPath, modBlacklist, modDatabase, useCaseInsensitiveFilePaths: this.Settings.UseCaseInsensitivePaths).ToArray();
  
@@ -755,7 +764,7 @@ index d3de474..d49348b 100644
              // filter out ignored mods
              foreach (IModMetadata mod in mods.Where(p => p.IsIgnored))
                  this.Monitor.Log($"  Skipped {mod.GetRelativePathWithRoot()} (folder name starts with a dot).");
-@@ -495,6 +509,7 @@ internal class SCore : IDisposable
+@@ -508,6 +524,7 @@ internal class SCore : IDisposable
  
              // load mods
              mods = resolver.ProcessDependencies(mods, modDatabase).ToArray();
@@ -763,7 +772,7 @@ index d3de474..d49348b 100644
              this.LoadMods(mods, this.Toolkit.JsonHelper, this.ContentCore, modDatabase);
  
              // check for software likely to cause issues
-@@ -1830,6 +1845,8 @@ internal class SCore : IDisposable
+@@ -1881,6 +1898,8 @@ internal class SCore : IDisposable
          }
  
          // validate all content files
@@ -772,7 +781,7 @@ index d3de474..d49348b 100644
          List<string>? modifiedFiles = null;
          using (MD5 md5 = MD5.Create())
          {
-@@ -1850,6 +1867,7 @@ internal class SCore : IDisposable
+@@ -1901,6 +1920,7 @@ internal class SCore : IDisposable
                  }
              }
          }
@@ -780,7 +789,7 @@ index d3de474..d49348b 100644
  
          // log missing files
          if (hashes.Count > 0)
-@@ -1934,6 +1952,7 @@ internal class SCore : IDisposable
+@@ -1985,6 +2005,7 @@ internal class SCore : IDisposable
          this.ReloadTranslations(loaded);
  
          // initialize loaded non-content-pack mods
@@ -788,7 +797,7 @@ index d3de474..d49348b 100644
          this.Monitor.Log("Launching mods...", LogLevel.Debug);
          foreach (IModMetadata metadata in loadedMods)
          {
-@@ -1984,6 +2003,7 @@ internal class SCore : IDisposable
+@@ -2035,6 +2056,7 @@ internal class SCore : IDisposable
          this.ModRegistry.AreAllModsInitialized = true;
  
          this.Monitor.Log("Mods loaded and ready!", LogLevel.Debug);
