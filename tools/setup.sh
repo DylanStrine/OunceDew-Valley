@@ -2,35 +2,77 @@
 # SPDX-License-Identifier: MIT
 #
 # One-time setup on your Mac (Apple Silicon recommended, Docker running):
-#   1. Fetches ounce-the-spire-2 at a pinned commit into work/sts2 and runs its own setup,
-#      which fetches the Switch 2 CoreCLR fork, libounce fork, ounce-devkit and the .NET 9 SDK.
-#   2. Builds the Docker images (ounce-devkit:latest and the STS2 engine image).
+#   1. Fetches ounce-the-spire-2 at a pinned commit into work/sts2, and the parts of its
+#      toolchain this project uses (ounce-devkit, libounce, the CoreCLR fork) plus the .NET SDK.
+#      (Its own tools/setup.sh also fetches Godot, Spine and more for Slay the Spire 2, which
+#      this project doesn't use, so those are skipped.)
+#   2. Builds the ounce-devkit:latest Docker image (compilers, libounce, OunceVK, libkaihen).
 #   3. Downloads the .NET 9.0.7 runtime pack (osx-arm64) and keeps its managed assemblies,
 #      which must match the CoreCLR fork's version exactly.
+#
+# PREBUILT=1 skips the CoreCLR fork's source (about 2 GB): build.py sets it when it will
+# download the prebuilt runtime (see tools/prebuilt.py) instead of building it.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 WORK="$ROOT/work"
 STS2="$WORK/sts2"
-STS2_COMMIT=9aceb54fe29cd688bf0b4abd5753399e48dbaf49
 DOTNET_VERSION=9.0.7
+SDK_VERSION=9.0.302
+# Pinned commits (the same as ounce-the-spire-2's tools/setup.sh at STS2_COMMIT).
+# tools/prebuilt.py reads these lines: a prebuilt runtime is only used for the same commits.
+STS2_COMMIT=9aceb54fe29cd688bf0b4abd5753399e48dbaf49
+DEVKIT_COMMIT=5e957599bd498643d82e5470aec80da67a12685d
+RUNTIME_COMMIT=d68097cdd2f7d6baf21da89523f998c45b2e515d
+LIBOUNCE_COMMIT=086e0be5db43ac5aed79f0c1e359f823286ee82c
 
-mkdir -p "$WORK"
+# fetch_repo DIR URL COMMIT: a shallow checkout of one commit (kept as it is if already there).
+fetch_repo() {
+    dir=$1 url=$2 commit=$3
+    if [ -e "$dir/.git" ] && git -C "$dir" rev-parse HEAD >/dev/null 2>&1; then
+        current=$(git -C "$dir" rev-parse HEAD)
+        if [ "$current" = "$commit" ]; then
+            echo "$(basename "$dir"): already at $commit"
+        else
+            echo "$(basename "$dir"): keeping existing checkout at $current"
+        fi
+        return
+    fi
+    mkdir -p "$dir"
+    git -C "$dir" init -q
+    git -C "$dir" remote get-url origin >/dev/null 2>&1 || git -C "$dir" remote add origin "$url"
+    n=1
+    until git -C "$dir" fetch --depth 1 origin "$commit"; do
+        [ "$n" -ge 3 ] && { echo "error: couldn't fetch $url" >&2; exit 1; }
+        n=$((n + 1)); sleep 5
+    done
+    git -C "$dir" checkout -q --detach FETCH_HEAD
+}
 
-if [ ! -d "$STS2/.git" ]; then
-    git init "$STS2"
-    git -C "$STS2" remote add origin https://github.com/asuasu/ounce-the-spire-2.git
-    git -C "$STS2" fetch --depth 1 origin "$STS2_COMMIT"
-    git -C "$STS2" checkout --detach FETCH_HEAD
+mkdir -p "$STS2"
+fetch_repo "$STS2" https://github.com/asuasu/ounce-the-spire-2.git "$STS2_COMMIT"
+fetch_repo "$STS2/work/ounce-devkit" https://github.com/ouncebrew/ounce-devkit.git "$DEVKIT_COMMIT"
+fetch_repo "$STS2/work/libounce" https://github.com/asuasu/libounce.git "$LIBOUNCE_COMMIT"
+if [ "${PREBUILT:-0}" = 1 ]; then
+    echo "dotnet-runtime: skipped (the prebuilt runtime is downloaded instead)"
 else
-    echo "work/sts2 exists at $(git -C "$STS2" rev-parse HEAD); leaving it"
+    # A prebuilt runtime leaves only headers here, without .git: replace them with the checkout.
+    if [ -d "$STS2/work/dotnet-runtime" ] && [ ! -e "$STS2/work/dotnet-runtime/.git" ]; then
+        rm -rf "$STS2/work/dotnet-runtime"
+    fi
+    fetch_repo "$STS2/work/dotnet-runtime" https://github.com/asuasu/dotnet-runtime-ounce.git "$RUNTIME_COMMIT"
 fi
 
-# Their setup pins dotnet-runtime-ounce, libounce, ounce-devkit and installs the .NET 9 SDK.
-sh "$STS2/tools/setup.sh"
+# The .NET SDK, for the launcher and SMAPI (installed where ounce-the-spire-2 keeps it).
+SDK="$STS2/work/dotnet-sdk"
+if [ ! -x "$SDK/dotnet" ] || [ "$("$SDK/dotnet" --version 2>/dev/null)" != "$SDK_VERSION" ]; then
+    curl -fsSL --retry 3 https://dot.net/v1/dotnet-install.sh -o "$STS2/work/dotnet-install.sh"
+    sh "$STS2/work/dotnet-install.sh" --version "$SDK_VERSION" --install-dir "$SDK"
+fi
 
-# Images: ounce-devkit:latest (compilers, libounce, OunceVK, libkaihen) and the engine image.
-make -C "$STS2" image
+# The build image. (ounce-the-spire-2's "make image" also builds its Godot engine image,
+# which this project doesn't use.)
+docker build -t ounce-devkit:latest "$STS2/work/ounce-devkit"
 
 # Managed BCL for the runtime directory on the SD card.
 RUNTIME_OUT="$WORK/runtime-$DOTNET_VERSION"
@@ -79,10 +121,4 @@ if [ ! -f "$RUNTIME_OUT/System.Private.CoreLib.dll" ] ||
     fi
 fi
 echo "Runtime assemblies: $(ls "$RUNTIME_OUT" | wc -l | tr -d ' ') files in $RUNTIME_OUT"
-
-cat <<EOF
-
-Setup complete. Next:
-  make coreclr    # builds the Switch 2 CoreCLR (slow the first time)
-  make            # builds the NRO and the test DLL, then packages dist/switch/dotnet-hello
-EOF
+echo "Setup complete."

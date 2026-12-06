@@ -28,8 +28,10 @@ cd OunceDew-Valley
 python3 build.py
 ```
 
-It checks what's needed, finds your game, and builds everything (the first run takes a long
-time; later runs skip what's already done). Useful options:
+It checks what's needed, finds your game, and builds everything. The first run downloads the
+build tools and a prebuilt Switch 2 runtime, which takes a while; later runs skip what's already
+done. For a faster build, give Docker Desktop more CPUs and memory (Settings > Resources; at
+least 4 CPUs and 8 GB). Useful options:
 
 | Option | Effect |
 |---|---|
@@ -37,9 +39,11 @@ time; later runs skip what's already done). Useful options:
 | `--no-mods` | Build without SMAPI, for the plain game. |
 | `--game "/path/to/Stardew Valley.app/Contents/MacOS"` | Use a game install that isn't in the usual place. |
 | `--clean` | Redo every step. |
+| `--from-source` | Compile the Switch 2 runtime instead of downloading it (slower; needs about 30 GB). |
 
-Under the hood it runs `make setup`, `make coreclr`, `make host-stardew`, `make managed-stardew`,
-`make package-stardew` and `make smapi`, which you can also run yourself.
+Under the hood it runs `make setup`, downloads the runtime (or runs `make coreclr`), then
+`make host-stardew`, `make managed-stardew`, `make package-stardew` and `make smapi`, which you
+can also run yourself.
 
 ## Installing on the SD card
 
@@ -120,6 +124,8 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
   without spaces, such as `~/OunceDew-Valley`. build.py now checks for this.
 - **Builds fail with `image ounce-devkit:latest not found`:** the Docker images were deleted
   (for example by a Docker purge). Run `make setup` again.
+- **The prebuilt runtime can't be downloaded:** build.py says why and builds it from source
+  instead, which takes longer and needs more disk space.
 - **build.py can't find your game:** pass `--game`; see [Building](#building).
 - **Out of memory or the JIT fails at start-up:** open hbmenu by holding R on a game, not from the
   album.
@@ -130,9 +136,16 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
 ## Licences and credits
 
 - This project's own code is MIT (see `LICENSE`).
-- [ounce-the-spire-2](https://github.com/asuasu/ounce-the-spire-2), the Switch 2 CoreCLR fork and
-  .NET are MIT; libounce is ISC; devkitPro, SDL2, OpenAL Soft (LGPL-2.1), libpng, zlib, Mesa and
-  OunceVK keep their own licences. They're used from the devkit, not included here.
+- [ounce-the-spire-2](https://github.com/asuasu/ounce-the-spire-2) is used as the build source
+  (fetched by `make setup`, not included here), under its own terms; at the time of writing it
+  has no LICENSE file.
+- The Switch 2 CoreCLR fork and .NET are MIT; libounce is ISC; devkitPro, SDL2, OpenAL Soft
+  (LGPL-2.1), libpng, zlib, Mesa and OunceVK keep their own licences. They're used from the
+  devkit, not included here.
+- The prebuilt runtime that build.py downloads is the .NET runtime (MIT, with its third-party
+  notices) compiled for the Switch 2, with ounce-the-spire-2's runtime compatibility code
+  (`runtime/switch2`) compiled in; the .NET licence files are inside it. Details are in
+  `docs/DETAILS.md`.
 - [SMAPI](https://github.com/Pathoschild/SMAPI) is LGPL-3.0; it's built from source with our patch
   (`patches/smapi/`, LGPL-3.0) and not redistributed.
 - No Nintendo SDK, keys or firmware are used or included.

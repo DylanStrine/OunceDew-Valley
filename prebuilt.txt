@@ -1,0 +1,6 @@
+# The prebuilt Switch 2 CoreCLR that build.py downloads (written by tools/prebuilt.py pack).
+# Used only while 'python3 tools/prebuilt.py id' prints this id.
+id=4a4f57de36c94cd5
+sha256=6aa3899049e28afb97a0f40880c5c145f0500f8b297df52c3d12b32f935f2d01
+size=12159973
+url=https://github.com/DylanStrine/OunceDew-Valley/releases/download/runtime-4a4f57de36c94cd5/coreclr-switch2-4a4f57de36c94cd5.tar.gz

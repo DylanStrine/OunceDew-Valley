@@ -135,6 +135,32 @@ Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
 | `no_menu_warmup.txt` | Don't set up a game menu in the background at the start of the first day. |
 | `no_file_check_cache.txt` | Ask the SD card every time a content pack checks whether a file exists, instead of remembering. |
 
+## Prebuilt runtime
+
+Compiling the Switch 2 CoreCLR needs its 2 GB source and a long compile, so build.py downloads
+a prebuilt copy instead (about 12 MB, from this repository's GitHub Releases). It holds only
+the CoreCLR static libraries (debug info stripped), one generated header, the CoreCLR fork's
+`src/native` headers and the .NET licence files: no game files. The libraries include two
+files compiled from ounce-the-spire-2 (`runtime/switch2/coreclr_compat.c` and
+`coreclr_doublemapping.cpp`); that repository is used under its own terms and, at the time of
+writing, has no LICENSE file. `prebuilt.txt` lists its
+runtime ID, SHA-256 and URL. The download is used only when its SHA-256 matches and its ID is
+this checkout's (`python3 tools/prebuilt.py id`), a hash of the pinned commits in
+`tools/setup.sh` and the runtime patches in `patches/`. When those change, build.py builds
+from source until a new archive is made. `--from-source` always builds it.
+
+To make a new archive after changing a runtime patch:
+
+1. Build the runtime from source: `python3 build.py --from-source` (or `make coreclr`).
+2. `python3 tools/prebuilt.py pack`. It checks the runtime was built from exactly the pinned
+   commits and every patch, then writes `work/prebuilt/coreclr-switch2-<id>.tar.gz` and updates
+   `prebuilt.txt`.
+3. On GitHub, create a release tagged `runtime-<id>` and attach that archive (the URL in
+   `prebuilt.txt` must work), then commit `prebuilt.txt`.
+
+With the prebuilt runtime, crash addresses inside CoreCLR still resolve to function names,
+but not to source lines; build with `--from-source` to get those.
+
 ## Reading a crash
 
 If the process dies of a CPU fault and the console reports it, native.log

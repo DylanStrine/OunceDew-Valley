@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 BUILD_IMAGE ?= ounce-devkit:latest
 DOTNET      ?= $(CURDIR)/work/sts2/work/dotnet-sdk/dotnet
+# Parallel compile jobs inside Docker (build.py sets this from Docker Desktop's CPUs and memory).
+JOBS        ?= 8
 
 .PHONY: smapi smapi-source smapi-build package-smapi all setup coreclr host managed package clean monogame host-monogame managed-monogame package-monogame stardew host-stardew managed-stardew package-stardew
 
@@ -34,11 +36,12 @@ coreclr:
 	done
 	mkdir -p $(RUNTIME_SRC)/artifacts/obj
 	bash $(RUNTIME_SRC)/eng/native/version/copy_version_files.sh
-	$(MAKE) -C work/sts2 coreclr
+	# As ounce-the-spire-2's "make coreclr", but passing JOBS through.
+	docker run --rm -e JOBS=$(JOBS) -v "$(CURDIR)/work/sts2:/work" -w /work $(BUILD_IMAGE) sh /work/runtime/build-coreclr-switch2.sh
 
 host:
 	# Mount work/sts2 at /work as the STS2 build does: libounce's dependency files record those paths.
-	docker run --rm -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
+	docker run --rm -e JOBS=$(JOBS) -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
 
 managed:
 	$(DOTNET) build managed/HelloSwitch2/HelloSwitch2.csproj --configuration Release --nologo
@@ -50,7 +53,7 @@ package:
 monogame: host-monogame managed-monogame package-monogame
 
 host-monogame:
-	docker run --rm -e APP=monogame -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
+	docker run --rm -e JOBS=$(JOBS) -e APP=monogame -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
 
 managed-monogame:
 	$(DOTNET) build managed/HelloMonoGame/HelloMonoGame.csproj --configuration Release --nologo
@@ -64,7 +67,7 @@ stardew: host-stardew managed-stardew package-stardew
 
 host-stardew:
 	sh tools/game_icon.sh $(if $(GAME),"$(GAME)")
-	docker run --rm -e APP=stardew -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
+	docker run --rm -e JOBS=$(JOBS) -e APP=stardew -v "$(CURDIR)/work/sts2:/work" -v "$(CURDIR):/proj" -w /proj $(BUILD_IMAGE) sh /proj/tools/build-host.sh
 
 managed-stardew:
 	$(DOTNET) build managed/StardewLauncher/StardewLauncher.csproj --configuration Release --nologo
