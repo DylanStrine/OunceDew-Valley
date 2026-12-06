@@ -80,6 +80,10 @@ def check_prerequisites():
     say("Checking what's needed")
     if platform.system() != "Darwin":
         fail("this builds on a Mac only.")
+    if " " in ROOT:
+        fail(f"the folder path has a space in it:\n  {ROOT}\n"
+             "The build tools (make, Docker) can't handle that. Move or rename the folder to a path\n"
+             "without spaces, for example ~/OunceDew-Valley, and run build.py there.")
     if platform.machine() != "arm64":
         print("    note: not an Apple Silicon Mac; the build expects one and may not work.")
     for tool in ("git", "curl", "make", "docker", "unzip"):

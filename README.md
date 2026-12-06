@@ -20,7 +20,7 @@ patched CoreCLR 9 (the Switch 2 runtime from
 
 ## Building
 
-Clone the repository and run one command in its folder:
+Clone the repository (to a folder whose path has no spaces) and run one command in its folder:
 
 ```sh
 git clone https://github.com/DylanStrine/OunceDew-Valley.git
@@ -115,6 +115,9 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
 
 ## Troubleshooting
 
+- **`make setup` fails with `'docker buildx build' requires 1 argument`:** the folder's path has
+  a space in it (for example `OunceDew-Valley-main 2` from a ZIP download). Move it to a path
+  without spaces, such as `~/OunceDew-Valley`. build.py now checks for this.
 - **Builds fail with `image ounce-devkit:latest not found`:** the Docker images were deleted
   (for example by a Docker purge). Run `make setup` again.
 - **build.py can't find your game:** pass `--game`; see [Building](#building).
