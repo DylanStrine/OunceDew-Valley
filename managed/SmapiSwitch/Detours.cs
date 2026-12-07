@@ -14,6 +14,7 @@
 //     stub that loads the real target from its data page and jumps there), and MonoMod.Common
 //     22.x knows only older arm64 precode layouts. .NET 9's FixupPrecode and StubPrecode are
 //     followed here to the method's compiled code, so the jump lands where every caller goes.
+//     A virtual method nobody has called yet is compiled first (see GetFunctionPointer).
 //
 // The host turns tiered compilation off in SMAPI mode, so a patched method is not compiled again
 // behind Harmony's back. Install() must run before SMAPI (and so Harmony) starts.
@@ -223,7 +224,7 @@ internal sealed unsafe class SwitchNativePlatform : IDetourNativePlatform
 /// <summary>Runtime side: MonoMod's .NET Core platform (no JIT hooks), with .NET 9 arm64 precodes followed.</summary>
 internal sealed unsafe class SwitchRuntimePlatform : DetourRuntimeNETCorePlatform
 {
-    private static int _lookups;
+    private static int _lookups, _compiledLate;
     private static readonly MethodInfo? GetMethodDescriptor =
         typeof(System.Reflection.Emit.DynamicMethod).GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance);
 
@@ -245,10 +246,55 @@ internal sealed unsafe class SwitchRuntimePlatform : DetourRuntimeNETCorePlatfor
         return base.GetMethodHandle(method);
     }
 
+    /// <summary>
+    /// The compiler may build a small method into its callers, and a patch on it then does nothing
+    /// there. MonoMod marks every method it patches as "don't inline" for the .NET versions it
+    /// knows; its base class for .NET Core doesn't. In .NET 9 the flag (mdfNotInline) is in the
+    /// same place: MethodDesc.m_wFlags, 6 bytes in.
+    /// </summary>
+    protected override void DisableInlining(MethodBase method, RuntimeMethodHandle handle)
+    {
+        if (handle.Value != IntPtr.Zero)
+            *((ushort*)handle.Value + 3) |= 0x2000;
+    }
+
     protected override IntPtr GetFunctionPointer(MethodBase method, RuntimeMethodHandle handle)
     {
-        IntPtr start = base.GetFunctionPointer(method, handle);
-        IntPtr first = start;
+        IntPtr first = base.GetFunctionPointer(method, handle);
+        IntPtr start = Follow(first);
+        if (IsUncompiled(start))
+        {
+            // MonoMod has the method compiled before this, but .NET 9 skips that for a virtual method that has
+            // no entry point yet (nobody called it). Asking for the function pointer just made one, so now it
+            // works. Without this the jump goes into a stub that normal virtual calls never use.
+            try
+            {
+                var arguments = method.DeclaringType?.GetGenericArguments() ?? Type.EmptyTypes;
+                if (method.IsGenericMethod)
+                    arguments = arguments.Concat(method.GetGenericArguments()).ToArray();
+                if (arguments.Length > 0)
+                    PrepareMethod(method, handle, arguments.Select(p => p.TypeHandle).ToArray());
+                else
+                    PrepareMethod(method, handle);
+            }
+            catch (Exception ex)
+            {
+                Detours.Log($"couldn't compile {method.DeclaringType?.FullName}.{method.Name}: {ex.Message}");
+            }
+            start = Follow(first);
+            if (IsUncompiled(start))
+                Detours.Log($"{method.DeclaringType?.FullName}.{method.Name} isn't compiled: a patch on it may do nothing");
+            else if (Interlocked.Increment(ref _compiledLate) <= 200)
+                Detours.Log($"compiled {method.DeclaringType?.FullName}.{method.Name} for its patch");
+        }
+        if (Interlocked.Increment(ref _lookups) <= 40)
+            Detours.Log($"code of {method.DeclaringType?.Name}.{method.Name}: 0x{(long)first:X} -> 0x{(long)start:X}");
+        return start;
+    }
+
+    /// <summary>Follow precodes to the compiled code, or to a precode that isn't compiled yet.</summary>
+    private static IntPtr Follow(IntPtr start)
+    {
         for (int hop = 0; hop < 8; hop++)
         {
             IntPtr next = FollowPrecode(start);
@@ -256,9 +302,15 @@ internal sealed unsafe class SwitchRuntimePlatform : DetourRuntimeNETCorePlatfor
                 break;
             start = next;
         }
-        if (Interlocked.Increment(ref _lookups) <= 40)
-            Detours.Log($"code of {method.DeclaringType?.Name}.{method.Name}: 0x{(long)first:X} -> 0x{(long)start:X}");
         return start;
+    }
+
+    /// <summary>Whether <paramref name="code"/> is a FixupPrecode that still points at its own fixup.</summary>
+    private static bool IsUncompiled(IntPtr code)
+    {
+        uint* insn = (uint*)code;
+        return TryLiteralLoad(code, insn[0], out int reg, out IntPtr slot) && reg == 11 && slot - code >= 0x100 && insn[1] == Br(reg)
+            && *(IntPtr*)slot == code + 8;
     }
 
     /// <summary>If <paramref name="code"/> is a .NET 9 arm64 precode with a compiled target, get the target.</summary>

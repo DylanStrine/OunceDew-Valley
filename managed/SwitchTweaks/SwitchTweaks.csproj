@@ -16,6 +16,7 @@
     <Reference Include="0Harmony" HintPath="$(SmapiBin)/0Harmony.dll" Private="False" />
     <Reference Include="Stardew Valley" HintPath="$(GameDir)/Stardew Valley.dll" Private="False" />
     <Reference Include="StardewValley.GameData" HintPath="$(GameDir)/StardewValley.GameData.dll" Private="False" />
+    <Reference Include="xTile" HintPath="$(GameDir)/xTile.dll" Private="False" />
     <Reference Include="MonoGame.Framework" HintPath="$(GameDir)/MonoGame.Framework.dll" Private="False" />
     <None Include="manifest.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

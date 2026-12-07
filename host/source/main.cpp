@@ -100,6 +100,9 @@ extern "C" void *hello_missing_stub(const char *library_name, const char *entryp
 // MonoGame's dlopen/dlsym/uname (source-mg/mg_native.c).
 extern "C" void *mg_resolve(const char *library_name, const char *entrypoint_name);
 extern "C" void SDL_SetMainReady(void);
+#ifdef HOST_APP_STARDEW
+extern "C" void switch2host_read_ahead_start(void);
+#endif
 extern "C" void mg_set_app_dir(const char *directory);
 #endif
 
@@ -384,6 +387,9 @@ int main(int argc, char *argv[])
 #ifdef HOST_APP_STARDEW
     // Faster CPU while everything loads (SwitchTweaks ends it at the title screen).
     switch2host_cpu_boost(1);
+    // Reads the files the last start used before the game asks for them (source-mg/stat_cache.c).
+    if (smapi_mode())
+        switch2host_read_ahead_start();
     // A picture and a status line until the game draws (source-mg/splash.c).
     {
         struct stat no_splash;

@@ -73,6 +73,7 @@ enum { MG_GL_RENDERER = 0x1F01, MG_GL_VERSION = 0x1F02 };
 extern int SDL_GL_SetAttribute(int attribute, int value);
 extern void *SDL_GL_CreateContext(void *window);
 extern void *SDL_GL_GetProcAddress(const char *name);
+void *mg_SDL_GL_GetProcAddress(const char *name); // hires.c
 extern void *SDL_CreateWindow(const char *title, int x, int y, int w, int h, unsigned int flags);
 extern const char *SDL_GetError(void);
 
@@ -125,7 +126,8 @@ void mg_game_size(int *w, int *h)
 //   console's TV settings) instead of 1920x1080. The game's back buffer follows the screen, and
 //   SwitchTweaks doubles the zoom and UI scale so everything keeps its size. Docking and
 //   undocking while playing resizes the screen. Needs SMAPI with SwitchTweaks (ignored with
-//   vanilla.txt or without the mod), since the game itself doesn't follow the resize.
+//   vanilla.txt or without the mod), since the game itself doesn't follow the resize. The
+//   Resolution option in the game's menu makes and deletes the file, and switches right away.
 // hz120.txt: in handheld mode, run the screen at 120 Hz. The game still makes 60 frames a
 //   second (its logic is fixed at 60), but each one shows up to 8 ms sooner.
 // novrr.txt: decline variable refresh rate. VRR is requested by default; the system uses it
@@ -154,6 +156,7 @@ static void read_display_options(void)
 }
 
 static int g_desktop_w = 1920, g_desktop_h = 1080; // SDL's display mode
+static int g_size_checks;                         // frames left in which to look often for a new screen size
 
 // The screen size for the current operation mode.
 static void screen_size_for_mode(int *w, int *h)
@@ -162,11 +165,27 @@ static void screen_size_for_mode(int *w, int *h)
     *h = g_desktop_h;
     if (g_opt_4k > 0 && appletGetOperationMode() == AppletOperationMode_Console) {
         s32 dw = 0, dh = 0;
-        if (R_SUCCEEDED(appletGetDefaultDisplayResolution(&dw, &dh)) && dw > *w && dh > *h) {
+        Result rc = appletGetDefaultDisplayResolution(&dw, &dh);
+        static s32 logged_w = -1, logged_h = -1;
+        if (dw != logged_w || dh != logged_h) {
+            fprintf(stderr, "mg: 4K is on and the console is docked: its TV output is %dx%d (result 0x%x)\n", (int)dw, (int)dh, rc);
+            logged_w = dw;
+            logged_h = dh;
+        }
+        if (R_SUCCEEDED(rc) && dw > *w && dh > *h) {
             *w = dw;
             *h = dh;
         }
     }
+}
+
+// The Resolution option in the game's menu (SwitchTweaks, main thread). The screen is resized at the next swap.
+void switch2host_set_4k(int on)
+{
+    g_opt_4k = on != 0;
+    g_size_checks = 6 * 60;
+    fprintf(stderr, "mg: 4K docked turned %s in the menu (%s)\n", on ? "on" : "off",
+            appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
 }
 
 static void read_screen_size(void)
@@ -186,7 +205,7 @@ extern int SDL_GetCurrentDisplayMode(int display, MgDisplayMode *mode);
 static int mg_SDL_GetDesktopDisplayMode(int display, MgDisplayMode *mode)
 {
     int result = SDL_GetDesktopDisplayMode(display, mode);
-    if (result == 0 && mode && g_opt_4k > 0) {
+    if (result == 0 && mode && g_screen_w > 0) {
         mode->w = g_screen_w;
         mode->h = g_screen_h;
     }
@@ -196,9 +215,26 @@ static int mg_SDL_GetDesktopDisplayMode(int display, MgDisplayMode *mode)
 static int mg_SDL_GetCurrentDisplayMode(int display, MgDisplayMode *mode)
 {
     int result = SDL_GetCurrentDisplayMode(display, mode);
-    if (result == 0 && mode && g_opt_4k > 0) {
+    if (result == 0 && mode && g_screen_w > 0) {
         mode->w = g_screen_w;
         mode->h = g_screen_h;
+    }
+    return result;
+}
+
+// In borderless mode MonoGame takes the window's size from the display's bounds whenever it applies a
+// change, so with SDL's own (1920x1080) the game went back to that right after a switch to 4K.
+typedef struct {
+    int x, y, w, h;
+} MgRect;
+extern int SDL_GetDisplayBounds(int display, MgRect *rect);
+
+static int mg_SDL_GetDisplayBounds(int display, MgRect *rect)
+{
+    int result = SDL_GetDisplayBounds(display, rect);
+    if (result == 0 && rect && g_screen_w > 0) {
+        rect->w = g_screen_w;
+        rect->h = g_screen_h;
     }
     return result;
 }
@@ -359,17 +395,21 @@ extern unsigned int SDL_GetTicks(void);
 // 4K mode: when the console is docked or undocked, move the screen to the new mode's size and
 // tell the game (a window-size event; SwitchTweaks then has the game apply it). The new default
 // resolution can become readable a little after the operation-mode change, so it's rechecked
-// for a few seconds.
+// often for a few seconds, and then every few seconds (the TV output setting can change too).
+// This starts when the loading screen ends; the console may have been docked since the window was made.
 static void follow_operation_mode(void *window)
 {
-    static int last_mode = -1, recheck;
+    static int last_mode = -1;
+    static unsigned int frame;
     int mode = (int)appletGetOperationMode();
     if (mode != last_mode) {
-        if (last_mode >= 0)
-            recheck = 6 * 60;
+        g_size_checks = 6 * 60;
         last_mode = mode;
     }
-    if (recheck <= 0 || recheck-- % 30)
+    if (g_size_checks > 0) {
+        if (g_size_checks-- % 30)
+            return;
+    } else if (++frame % 180)
         return;
     int w, h;
     screen_size_for_mode(&w, &h);
@@ -463,9 +503,25 @@ static int load_gl(void)
     return 1;
 }
 
+// hires.c
+int hires_back_buffer(int *w, int *h);
+
 static void scale_to_screen(void)
 {
-    int w = g_game_w, h = g_game_h;
+    int w, h;
+    // (a viewport of another shape is only a part of the picture)
+    if (!hires_back_buffer(&w, &h) || w > g_screen_w || h > g_screen_h || w < 1280 || w * g_screen_h != h * g_screen_w) {
+        w = g_game_w;
+        h = g_game_h;
+    } else if (w != g_game_w || h != g_game_h) {
+        // What MonoGame really draws counts: going by our own idea of its size, the picture would
+        // fill only a part of the screen.
+        static int logged_w, logged_h;
+        if (w != logged_w || h != logged_h)
+            fprintf(stderr, "mg: the game draws at %dx%d, not %dx%d (screen %dx%d)\n", w, h, g_game_w, g_game_h, g_screen_w, g_screen_h);
+        logged_w = w;
+        logged_h = h;
+    }
     if (w <= 0 || h <= 0 || (w == g_screen_w && h == g_screen_h) || w > g_screen_w || h > g_screen_h)
         return;
     if (!load_gl())
@@ -525,8 +581,7 @@ static void mg_SDL_GL_SwapWindow(void *window)
         mg_input_frame();
         return;
     }
-    if (g_opt_4k > 0)
-        follow_operation_mode(window);
+    follow_operation_mode(window);
     scale_to_screen();
     SDL_GL_SwapWindow(window);
     static int policy_applied;
@@ -849,5 +904,7 @@ const MgSymbol mg_sdl_wrappers[] = {
     {"SDL_GL_SetSwapInterval", (void *)mg_SDL_GL_SetSwapInterval},
     {"SDL_GetDesktopDisplayMode", (void *)mg_SDL_GetDesktopDisplayMode},
     {"SDL_GetCurrentDisplayMode", (void *)mg_SDL_GetCurrentDisplayMode},
+    {"SDL_GetDisplayBounds", (void *)mg_SDL_GetDisplayBounds},
+    {"SDL_GL_GetProcAddress", (void *)mg_SDL_GL_GetProcAddress},
     {0, 0},
 };

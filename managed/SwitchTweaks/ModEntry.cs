@@ -87,9 +87,10 @@ public sealed class ModEntry : Mod
     /// <summary>Detailed logs (hitches, timings, speed checks) are only made with an empty debug_logs.txt in the app folder; the launcher checks the same file.</summary>
     internal static readonly bool DebugLogs = File.Exists("/switch/stardew/debug_logs.txt");
 
-    // CPU boost (faster CPU, slower GPU): the host turns it on at launch; it stays on until the
-    // boot's work is done (precompiling included), then only while a save loads, or with
-    // cpu_boost.txt also while playing.
+    // CPU boost (faster CPU, slower GPU): the host turns it on at launch. It stays on until a save
+    // has been running for 10 s (the first day's start and some mods' first tick are part of the
+    // wait), then it's on from going to bed until the next day starts and after leaving the save, or
+    // with cpu_boost.txt all the time.
     private bool Boosted = true;
     private volatile bool BootDone;
 
@@ -107,6 +108,34 @@ public sealed class ModEntry : Mod
 
     [DllImport("Switch2Host", EntryPoint = "stat_cache_counts")]
     private static extern unsafe void StatCacheCounts(ulong* counts);
+
+    [DllImport("Switch2Host", EntryPoint = "read_ahead_end")]
+    private static extern unsafe void ReadAheadEnd(long* results);
+
+    private long InSaveSince;
+    private bool ReadAheadEnded;
+
+    /// <summary>Loading is over: the host stops reading ahead and writes the list of files for the next start (host/source-mg/stat_cache.c).</summary>
+    private void EndReadAhead()
+    {
+        new Thread(() =>
+        {
+            try
+            {
+                long[] r = new long[5];
+                unsafe
+                {
+                    fixed (long* p = r)
+                        ReadAheadEnd(p);
+                }
+                this.Monitor.Log($"Reading ahead: the game got {r[0]} files ({r[1] >> 20} MiB) from memory, got to {r[3]} before they were ready, and {r[2]} weren't needed. List for the next start: {(r[4] >= 0 ? $"{r[4]} lines" : "not written")}.", LogLevel.Trace);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Couldn't end reading ahead: {ex.Message}", LogLevel.Trace);
+            }
+        }) { IsBackground = true, Name = "SwitchTweaks read-ahead" }.Start();
+    }
 
     private static readonly ulong[] FileCheckBuffer = new ulong[4];
     private static bool NoFileCheckCounts;
@@ -197,6 +226,7 @@ public sealed class ModEntry : Mod
         this.Config = helper.ReadConfig<ModConfig>();
         bool logHitches = this.Config.LogHitches && DebugLogs;
         helper.Events.Content.AssetRequested += this.OnAssetRequested;
+        Memory.Install(helper, this.Monitor);
         if (Profiler.Enabled)
             Profiler.Begin(this.Monitor);
         if (File.Exists("/switch/stardew/tiered.txt"))
@@ -244,6 +274,10 @@ public sealed class ModEntry : Mod
         {
             try { DrawTracking.Install(new HarmonyLib.Harmony("SwitchTweaks.DrawTracking"), helper, this.Monitor); }
             catch (Exception ex) { this.Monitor.Log($"Couldn't set up the Content Patcher Animations change: {ex}", LogLevel.Trace); }
+            try { OggLengths.Install(new HarmonyLib.Harmony("SwitchTweaks.OggLengths"), this.Monitor); }
+            catch (Exception ex) { this.Monitor.Log($"Couldn't set up quick music lengths: {ex}", LogLevel.Trace); }
+            try { SkipIntro.Install(new HarmonyLib.Harmony("SwitchTweaks.SkipIntro"), helper, this.Monitor); }
+            catch (Exception ex) { this.Monitor.Log($"Couldn't set up new saves without the intro: {ex}", LogLevel.Warn); }
             if (logHitches)
             {
                 // these do run at the title, so patch them here, while the main thread can't be in them
@@ -261,11 +295,8 @@ public sealed class ModEntry : Mod
                 }
                 try { NpcMapUpdates.Install(harmony, this.Monitor); }
                 catch (Exception ex) { this.Monitor.Log($"Couldn't set up the NPC Map Locations change: {ex}", LogLevel.Trace); }
-                if (DisplayModes.Enabled)
-                {
-                    try { DisplayModes.Install(harmony, this.Monitor); }
-                    catch (Exception ex) { this.Monitor.Log($"Couldn't set up 4K mode: {ex}", LogLevel.Warn); }
-                }
+                try { DisplayModes.Install(harmony, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up 4K mode: {ex}", LogLevel.Warn); }
                 if (logHitches)
                 {
                     try { MethodTimer.Install("SwitchTweaks.MethodTimer", ModConfig.TimedMethods.Concat(this.Config.ExtraTimedMethods).Distinct(), this.Monitor); }
@@ -279,8 +310,7 @@ public sealed class ModEntry : Mod
             if (this.SpreadTenMinute)
                 TenMinuteSpreader.OnUpdateTicked();
             NpcMapUpdates.OnUpdateTicked(this.Monitor);
-            if (DisplayModes.Enabled)
-                DisplayModes.OnUpdateTicked();
+            DisplayModes.OnUpdateTicked();
         };
         helper.Events.GameLoop.DayEnding += (_, _) => TenMinuteSpreader.FlushAll();
         helper.Events.GameLoop.Saving += (_, _) => TenMinuteSpreader.FlushAll();
@@ -336,6 +366,15 @@ public sealed class ModEntry : Mod
                 this.BootDone = true;
         };
         helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
+        // all mods have had GameLaunched by the first tick
+        helper.Events.GameLoop.UpdateTicking += this.OnFirstTick;
+    }
+
+    private void OnFirstTick(object? sender, UpdateTickingEventArgs e)
+    {
+        this.Helper.Events.GameLoop.UpdateTicking -= this.OnFirstTick;
+        try { EarlySerializers.Start(this.Monitor); }
+        catch (Exception ex) { this.Monitor.Log($"Couldn't make the save serializers early: {ex}", LogLevel.Trace); }
     }
 
     /// <summary>Mod assemblies a precompiling thread got stuck on, one name per line (left out from the next start on).</summary>
@@ -654,9 +693,22 @@ public sealed class ModEntry : Mod
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
         TitleMusic.OnUpdateTicked(this.Monitor);
+        if (DebugLogs)
+            SkipIntroLog.OnUpdateTicked(this.Monitor);
         if (DebugLogs && !StardewModdingAPI.Context.IsWorldReady)
             SpeedCheck.RunIfDue(this.Monitor, this.BootDone ? "title, precompiling over" : "title, precompiling");
-        bool want = !this.BootDone || StardewValley.Game1.gameMode == StardewValley.Game1.loadingMode;
+        bool inSave = StardewModdingAPI.Context.IsWorldReady;
+        if (!inSave)
+            this.InSaveSince = 0;
+        else if (this.InSaveSince == 0)
+            this.InSaveSince = Environment.TickCount64;
+        long inSaveMs = inSave ? Environment.TickCount64 - this.InSaveSince : 0;
+        if (!this.ReadAheadEnded && inSaveMs > 30000)
+        {
+            this.ReadAheadEnded = true;
+            this.EndReadAhead();
+        }
+        bool want = !this.BootDone || inSaveMs < 10000 || StardewValley.Game1.newDay;
         if (BoostInSave && StardewModdingAPI.Context.IsWorldReady)
             want = true;
         else if (BoostTest && !want && StardewModdingAPI.Context.IsWorldReady)

@@ -264,6 +264,70 @@ uint64_t __wrap_heapGetFreeSize(void)
     return __real_heapGetFreeSize() + room;
 }
 
+// For SwitchTweaks (Memory.cs), in bytes: the GC's segments, the other big blocks, the room left in
+// the extents, what's free elsewhere; and how many requests were refused so far.
+void switch2host_memory_state(int64_t out[5])
+{
+    LOCK();
+    out[0] = (int64_t)g_segment_bytes;
+    out[1] = (int64_t)g_other_bytes;
+    out[2] = (int64_t)(g_extent_bytes - g_segment_bytes - g_other_bytes);
+    UNLOCK();
+    out[3] = (int64_t)__real_heapGetFreeSize();
+    out[4] = (int64_t)__atomic_load_n(&g_refused, __ATOMIC_RELAXED);
+}
+
+// The GC never gave memory back. It asks mmap for a segment and one page more (to align it), returns
+// the page with munmap, and later the segment. The port's munmap only takes back exactly what one mmap
+// gave, and ignores anything else, so each segment the GC was done with was lost. A save makes blocks
+// of up to 128 MiB, which left several behind each night, until there was no room for the next save.
+// This counts what's left of each big mapping, and returns it whole once all its parts are.
+#include <sys/types.h>
+#define MAX_MAPPINGS 256
+typedef struct { uintptr_t start; size_t length, left; } Mapping;
+
+static Mapping g_mappings[MAX_MAPPINGS]; // behind g_lock
+static int g_mapping_count;
+
+void *__real_mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset);
+int __real_munmap(void *address, size_t length);
+
+void *__wrap_mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset)
+{
+    void *p = __real_mmap(address, length, protection, flags, fd, offset);
+    if (address || length < BIG_MIN || p == (void *)-1)
+        return p;
+    LOCK();
+    if (g_mapping_count < MAX_MAPPINGS)
+        g_mappings[g_mapping_count++] = (Mapping){(uintptr_t)p, length, length};
+    UNLOCK();
+    return p;
+}
+
+int __wrap_munmap(void *address, size_t length)
+{
+    uintptr_t at = (uintptr_t)address;
+    LOCK();
+    for (int i = 0; i < g_mapping_count; i++) {
+        Mapping *m = &g_mappings[i];
+        if (at < m->start || at - m->start >= m->length)
+            continue;
+        if (length > m->length - (at - m->start))
+            break;
+        m->left -= length < m->left ? length : m->left;
+        if (m->left) {
+            UNLOCK();
+            return 0;
+        }
+        Mapping whole = *m;
+        *m = g_mappings[--g_mapping_count];
+        UNLOCK();
+        return __real_munmap((void *)whole.start, whole.length);
+    }
+    UNLOCK();
+    return __real_munmap(address, length);
+}
+
 #ifndef BIG_ALLOC_TEST
 #include <sys/resource.h>
 

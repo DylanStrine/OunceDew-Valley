@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// Reads a Texture2D from one of the game's .xnb files (XNA's content format), so the loading
+// Reads a Texture2D or a SpriteFont from one of the game's .xnb files (XNA's content format), so the loading
 // screen can use the game's own art straight from the SD card instead of shipping any. The game's
 // files are LZX-compressed; this is a small LZX decoder written from the format's description
 // (window of 64 KiB, as XNA uses, no Intel E8 translation), only as much as XNB needs.
@@ -303,11 +303,11 @@ static int read_7bit(const uint8_t *d, size_t len, size_t *pos, uint32_t *v)
 
 static uint32_t u32le(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
-int xnb_load_texture(const char *path, unsigned char **rgba, int *width, int *height, char *why, size_t why_len)
+// The whole file, decompressed, from the list of type readers on. NULL with a reason in why.
+static uint8_t *load(const char *path, size_t *len, char *why, size_t why_len)
 {
-    *rgba = NULL;
     FILE *f = fopen(path, "rb");
-    if (!f) { snprintf(why, why_len, "can't open"); return 0; }
+    if (!f) { snprintf(why, why_len, "can't open"); return NULL; }
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -316,7 +316,7 @@ int xnb_load_texture(const char *path, unsigned char **rgba, int *width, int *he
         fclose(f);
         free(file);
         snprintf(why, why_len, "can't read");
-        return 0;
+        return NULL;
     }
     fclose(f);
     int ok = 0;
@@ -361,42 +361,140 @@ int xnb_load_texture(const char *path, unsigned char **rgba, int *width, int *he
         if (!data) { snprintf(why, why_len, "out of memory"); goto done; }
         memcpy(data, file + 10, dlen);
     }
-    {
-        // type readers, shared resources, then the object: a Texture2D
-        size_t p = 0;
-        uint32_t readers, n, shared, type;
-        if (!read_7bit(data, dlen, &p, &readers)) goto bad;
-        for (uint32_t i = 0; i < readers; i++) {
-            if (!read_7bit(data, dlen, &p, &n) || p + n + 4 > dlen) goto bad;
-            int is_texture = 0;
-            for (uint32_t k = 0; k + 15 <= n; k++)
-                if (memcmp(data + p + k, "Texture2DReader", 15) == 0) is_texture = 1;
-            if (i == 0 && !is_texture) {
-                snprintf(why, why_len, "not a texture");
-                goto done;
-            }
-            p += n + 4; // name, version
-        }
-        if (!read_7bit(data, dlen, &p, &shared) || !read_7bit(data, dlen, &p, &type) || type != 1) goto bad;
-        if (p + 20 > dlen) goto bad;
-        uint32_t format = u32le(data + p), w = u32le(data + p + 4), h = u32le(data + p + 8), mips = u32le(data + p + 12), bytes = u32le(data + p + 16);
-        p += 20;
-        (void)mips;
-        if (format != 0) { snprintf(why, why_len, "texture format %u isn't plain colour", format); goto done; }
-        if (!w || !h || w > 8192 || h > 8192 || bytes != w * h * 4 || p + bytes > dlen) goto bad;
-        *rgba = malloc(bytes);
-        if (!*rgba) { snprintf(why, why_len, "out of memory"); goto done; }
-        memcpy(*rgba, data + p, bytes);
-        *width = (int)w;
-        *height = (int)h;
-        ok = 1;
-        goto done;
+    ok = 1;
+done:
+    free(file);
+    free(z);
+    if (!ok) {
+        free(data);
+        return NULL;
     }
+    *len = dlen;
+    return data;
+}
+
+// Goes past the type readers and shared resources to the object, which must be read by this reader.
+static int find_object(const uint8_t *data, size_t dlen, const char *reader, size_t *pos)
+{
+    size_t p = 0, rn = strlen(reader);
+    uint32_t readers, n, shared, type;
+    int found = 0;
+    if (!read_7bit(data, dlen, &p, &readers)) return 0;
+    for (uint32_t i = 0; i < readers; i++) {
+        if (!read_7bit(data, dlen, &p, &n) || p + n + 4 > dlen) return 0;
+        for (uint32_t k = 0; k + rn <= n && i == 0; k++)
+            if (memcmp(data + p + k, reader, rn) == 0) found = 1;
+        p += n + 4; // name, version
+    }
+    if (!found || !read_7bit(data, dlen, &p, &shared) || !read_7bit(data, dlen, &p, &type) || type != 1) return 0;
+    *pos = p;
+    return 1;
+}
+
+int xnb_load_texture(const char *path, unsigned char **rgba, int *width, int *height, char *why, size_t why_len)
+{
+    *rgba = NULL;
+    size_t dlen, p;
+    uint8_t *data = load(path, &dlen, why, why_len);
+    if (!data)
+        return 0;
+    int ok = 0;
+    if (!find_object(data, dlen, "Texture2DReader", &p)) { snprintf(why, why_len, "not a texture"); goto done; }
+    if (p + 20 > dlen) goto bad;
+    uint32_t format = u32le(data + p), w = u32le(data + p + 4), h = u32le(data + p + 8), bytes = u32le(data + p + 16); // (12: mip levels)
+    p += 20;
+    if (format != 0) { snprintf(why, why_len, "texture format %u isn't plain colour", format); goto done; }
+    if (!w || !h || w > 8192 || h > 8192 || bytes != w * h * 4 || bytes > dlen - p) goto bad;
+    *rgba = malloc(bytes);
+    if (!*rgba) { snprintf(why, why_len, "out of memory"); goto done; }
+    memcpy(*rgba, data + p, bytes);
+    *width = (int)w;
+    *height = (int)h;
+    ok = 1;
+    goto done;
 bad:
     snprintf(why, why_len, "unexpected contents");
 done:
-    free(file);
     free(data);
-    free(z);
+    return ok;
+}
+
+// A SpriteFont: its texture, then lists of where the letters are in it, how they sit in their cells, which
+// characters they are, and how far apart they go. Each of those starts with the number of its type reader.
+int xnb_load_font(const char *path, XnbFont *font, char *why, size_t why_len)
+{
+    memset(font, 0, sizeof *font);
+    size_t dlen, p;
+    uint8_t *data = load(path, &dlen, why, why_len);
+    if (!data)
+        return 0;
+    int ok = 0;
+    uint32_t type;
+    if (!find_object(data, dlen, "SpriteFontReader", &p)) { snprintf(why, why_len, "not a font"); goto done; }
+    if (!read_7bit(data, dlen, &p, &type) || p + 20 > dlen) goto bad;
+    uint32_t format = u32le(data + p), w = u32le(data + p + 4), h = u32le(data + p + 8), bytes = u32le(data + p + 16);
+    p += 20;
+    // 5: DXT3, 4x4 pixels in 16 bytes, of which the first 8 are the pixels' alpha, 4 bits each
+    if (format != 5) { snprintf(why, why_len, "font texture format %u isn't DXT3", format); goto done; }
+    if (!w || !h || w > 4096 || h > 4096 || w % 4 || h % 4 || bytes != w * h || bytes > dlen - p) goto bad;
+    font->alpha = malloc(bytes);
+    if (!font->alpha) { snprintf(why, why_len, "out of memory"); goto done; }
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t *block = data + p + ((size_t)(y / 4) * (w / 4) + x / 4) * 16;
+            font->alpha[(size_t)y * w + x] = (unsigned char)((block[(y % 4) * 2 + x % 4 / 2] >> (x % 2 * 4) & 15) * 17);
+        }
+    p += bytes;
+    font->width = (int)w;
+    font->height = (int)h;
+
+    uint32_t count, n;
+    if (!read_7bit(data, dlen, &p, &type) || p + 4 > dlen) goto bad;
+    count = u32le(data + p);
+    size_t places = p += 4;
+    if (count > 0x10000 || (size_t)count * 16 > dlen - p) goto bad;
+    p += (size_t)count * 16;
+    if (!read_7bit(data, dlen, &p, &type) || p + 4 > dlen || u32le(data + p) != count) goto bad;
+    size_t cells = p += 4;
+    if ((size_t)count * 16 > dlen - p) goto bad;
+    p += (size_t)count * 16;
+    if (!read_7bit(data, dlen, &p, &type) || p + 4 > dlen || u32le(data + p) != count) goto bad;
+    size_t chars = p += 4;
+    for (uint32_t i = 0; i < count; i++) { // UTF-8
+        if (p >= dlen) goto bad;
+        p += data[p] < 0x80 ? 1 : data[p] < 0xE0 ? 2 : data[p] < 0xF0 ? 3 : 4;
+    }
+    if (p + 8 > dlen) goto bad;
+    memcpy(&font->spacing, data + p + 4, 4); // after the line height
+    p += 8;
+    if (!read_7bit(data, dlen, &p, &type) || p + 4 > dlen || (n = u32le(data + p)) != count) goto bad;
+    p += 4;
+    if ((size_t)n * 12 > dlen - p) goto bad;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t c = data[chars];
+        if (c >= 32 && c < 127) {
+            XnbLetter *l = &font->letters[c - 32];
+            uint32_t v[4];
+            for (int k = 0; k < 4; k++) v[k] = u32le(data + places + i * 16 + k * 4);
+            if (v[0] > w || v[1] > h || v[2] > w - v[0] || v[3] > h - v[1]) goto bad;
+            l->x = (int)v[0]; l->y = (int)v[1]; l->w = (int)v[2]; l->h = (int)v[3];
+            l->left = (int)u32le(data + cells + i * 16);
+            l->top = (int)u32le(data + cells + i * 16 + 4);
+            memcpy(&l->before, data + p + i * 12, 4);
+            memcpy(&l->wide, data + p + i * 12 + 4, 4);
+            memcpy(&l->after, data + p + i * 12 + 8, 4);
+        }
+        chars += c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    }
+    ok = 1;
+    goto done;
+bad:
+    snprintf(why, why_len, "unexpected contents");
+done:
+    free(data);
+    if (!ok) {
+        free(font->alpha);
+        font->alpha = NULL;
+    }
     return ok;
 }

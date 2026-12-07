@@ -1,3 +1,26 @@
+diff --git a/src/SMAPI.Toolkit/Serialization/JsonHelper.cs b/src/SMAPI.Toolkit/Serialization/JsonHelper.cs
+index 694c117..8e0127d 100644
+--- a/src/SMAPI.Toolkit/Serialization/JsonHelper.cs
++++ b/src/SMAPI.Toolkit/Serialization/JsonHelper.cs
+@@ -108,6 +108,18 @@ public class JsonHelper
+ 
+         // write file
+         string json = this.Serialize(model);
++
++        // Switch 2: some mods write all their files back each day, usually unchanged. Writing to the
++        // SD card is much slower than reading from it, so check first.
++        try
++        {
++            if (File.Exists(fullPath) && File.ReadAllText(fullPath) == json)
++                return;
++        }
++        catch (IOException)
++        {
++            // write it
++        }
+         File.WriteAllText(fullPath, json);
+     }
+ 
 diff --git a/src/SMAPI/Constants.cs b/src/SMAPI/Constants.cs
 index 89012a1..f9d1fa6 100644
 --- a/src/SMAPI/Constants.cs
@@ -32,7 +55,7 @@ index 89012a1..f9d1fa6 100644
  
      /// <summary>Get metadata for mapping assemblies to the current platform.</summary>
 diff --git a/src/SMAPI/Framework/ContentCoordinator.cs b/src/SMAPI/Framework/ContentCoordinator.cs
-index 15ac93f..bd7f2f7 100644
+index 15ac93f..4f28423 100644
 --- a/src/SMAPI/Framework/ContentCoordinator.cs
 +++ b/src/SMAPI/Framework/ContentCoordinator.cs
 @@ -1,4 +1,5 @@
@@ -41,17 +64,20 @@ index 15ac93f..bd7f2f7 100644
  using System.Collections.Generic;
  using System.Diagnostics.CodeAnalysis;
  using System.Globalization;
-@@ -78,6 +79,9 @@ internal class ContentCoordinator : IDisposable
+@@ -78,6 +79,12 @@ internal class ContentCoordinator : IDisposable
      /// <summary>The language enum values indexed by locale code.</summary>
      private Lazy<Dictionary<string, LocalizedContentManager.LanguageCode>> LocaleCodes;
  
 +    /// <summary>Switch 2: the asset names parsed so far, without and with locales (see <see cref="ParseAssetName"/>). Replaced when <see cref="LocaleCodes"/> changes.</summary>
 +    private volatile ConcurrentDictionary<string, AssetName>[] ParsedAssetNames = ContentCoordinator.NewParsedAssetNames();
 +
++    /// <summary>Switch 2: how many names were added to <see cref="ParsedAssetNames"/> since it was last cleared (asking the lookup itself is slow).</summary>
++    private int ParsedAssetNameCount;
++
      /// <summary>The cached asset load/edit operations to apply, indexed by asset name.</summary>
      private readonly TickCacheDictionary<IAssetName, AssetOperationGroup?> AssetOperationsByKey = new();
  
-@@ -223,6 +227,7 @@ internal class ContentCoordinator : IDisposable
+@@ -223,6 +230,7 @@ internal class ContentCoordinator : IDisposable
          // update locale cache for custom languages, and load it now (since languages added later won't work)
          var customLanguages = DataLoader.AdditionalLanguages(this.MainContentManager);
          this.LocaleCodes = new Lazy<Dictionary<string, LocalizedContentManager.LanguageCode>>(() => this.GetLocaleCodes(customLanguages));
@@ -59,7 +85,7 @@ index 15ac93f..bd7f2f7 100644
          _ = this.LocaleCodes.Value;
      }
  
-@@ -279,14 +284,32 @@ internal class ContentCoordinator : IDisposable
+@@ -279,14 +287,35 @@ internal class ContentCoordinator : IDisposable
      /// <exception cref="ArgumentException">The <paramref name="rawName"/> is null or empty.</exception>
      public AssetName ParseAssetName(string rawName, bool allowLocales)
      {
@@ -87,8 +113,11 @@ index 15ac93f..bd7f2f7 100644
 +                ? locale => this.LocaleCodes.Value.TryGetValue(locale, out LocalizedContentManager.LanguageCode langCode) ? langCode : null
 +                : _ => null
 +        );
-+        if (parsed.Count >= 50_000) // in case a mod makes up names without end
++        if (Interlocked.Increment(ref this.ParsedAssetNameCount) >= 50_000) // in case a mod makes up names without end
++        {
 +            parsed.Clear();
++            this.ParsedAssetNameCount = 0;
++        }
 +        parsed[rawName] = name;
 +        return name;
 +    }
@@ -677,18 +706,27 @@ index a1fbf83..f4c4d5c 100644
          if (!didExist)
          {
 diff --git a/src/SMAPI/Framework/Events/ManagedEvent.cs b/src/SMAPI/Framework/Events/ManagedEvent.cs
-index c293bb5..d27b354 100644
+index c293bb5..6a7d324 100644
 --- a/src/SMAPI/Framework/Events/ManagedEvent.cs
 +++ b/src/SMAPI/Framework/Events/ManagedEvent.cs
-@@ -105,6 +105,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
-         foreach (ManagedEventHandler<TEventArgs> handler in this.GetHandlers())
+@@ -102,9 +102,15 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+             return;
+ 
+         // raise event
+-        foreach (ManagedEventHandler<TEventArgs> handler in this.GetHandlers())
++        ManagedEventHandler<TEventArgs>[] handlers = this.GetHandlers();
++        bool switchLaunching = args is GameLaunchedEventArgs; // for the loading screen's progress bar
++        int switchDone = 0;
++        foreach (ManagedEventHandler<TEventArgs> handler in handlers)
          {
++            if (switchLaunching)
++                SwitchBootTiming.Progress(4, switchDone++, handlers.Length);
              Context.HeuristicModsRunningCode.Push(handler.SourceMod);
 +            var switchTimer = SwitchHandlerTiming.Start();
  
              try
              {
-@@ -117,6 +118,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+@@ -117,6 +123,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
              finally
              {
                  Context.HeuristicModsRunningCode.TryPop(out _);
@@ -696,7 +734,7 @@ index c293bb5..d27b354 100644
              }
          }
      }
-@@ -134,6 +136,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+@@ -134,6 +141,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
          {
              Context.HeuristicModsRunningCode.Push(handler.SourceMod);
  
@@ -704,7 +742,7 @@ index c293bb5..d27b354 100644
              try
              {
                  invoke(handler.SourceMod, args => handler.Handler(null, args));
-@@ -145,6 +148,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
+@@ -145,6 +153,7 @@ internal class ManagedEvent<TEventArgs> : IManagedEvent
              finally
              {
                  Context.HeuristicModsRunningCode.TryPop(out _);
@@ -902,6 +940,546 @@ index 59edad2..dac26df 100644
              File.Copy(this.LogFile.Path, Constants.FatalCrashLog, overwrite: true);
          }
          catch (Exception ex)
+diff --git a/src/SMAPI/Framework/ModLoading/AssemblyLoader.cs b/src/SMAPI/Framework/ModLoading/AssemblyLoader.cs
+index ff2b08d..53a0447 100644
+--- a/src/SMAPI/Framework/ModLoading/AssemblyLoader.cs
++++ b/src/SMAPI/Framework/ModLoading/AssemblyLoader.cs
+@@ -25,13 +25,13 @@ internal class AssemblyLoader : IDisposable
+     private readonly IMonitor Monitor;
+ 
+     /// <summary>Metadata for mapping assemblies to the current platform.</summary>
+-    private readonly PlatformAssemblyMap AssemblyMap;
++    private PlatformAssemblyMap AssemblyMap = null!;
+ 
+     /// <summary>A type => assembly lookup for types which should be rewritten.</summary>
+-    private readonly IDictionary<string, Assembly> TypeAssemblies;
++    private IDictionary<string, Assembly> TypeAssemblies = null!;
+ 
+     /// <summary>A minimal assembly definition resolver which resolves references to known loaded assemblies.</summary>
+-    private readonly AssemblyDefinitionResolver AssemblyDefinitionResolver;
++    private AssemblyDefinitionResolver AssemblyDefinitionResolver = null!;
+ 
+     /// <summary>Provides assembly symbol readers for Mono.Cecil.</summary>
+     private readonly SymbolReaderProvider SymbolReaderProvider = new();
+@@ -43,7 +43,7 @@ internal class AssemblyLoader : IDisposable
+     private readonly HashSet<IDisposable> Disposables = [];
+ 
+     /// <summary>The instruction finders and rewriters to apply.</summary>
+-    private readonly IInstructionHandler[] InstructionHandlers;
++    private IInstructionHandler[] InstructionHandlers = null!;
+ 
+     /// <summary>Whether to rewrite mods for compatibility.</summary>
+     private readonly bool RewriteMods;
+@@ -51,6 +51,18 @@ internal class AssemblyLoader : IDisposable
+     /// <summary>Whether to include more technical details about broken mods in the TRACE logs. This is mainly useful for creating compatibility rewriters.</summary>
+     private readonly bool LogTechnicalDetailsForBrokenMods;
+ 
++    /// <summary>Switch 2: prepares the fields above when the first mod isn't in the cache, or <c>null</c> once that's done.</summary>
++    private Action? SwitchPrepare;
++
++    /// <summary>Switch 2: the kept results from earlier starts.</summary>
++    private readonly SwitchModCache SwitchCache;
++
++    /// <summary>Switch 2: the DLLs loaded from the cache whose definitions haven't been read, with their folders.</summary>
++    private readonly List<(string Folder, SwitchModCache.Dll Dll)> SwitchUnread = [];
++
++    /// <summary>Switch 2: the result for the mod being loaded, to keep.</summary>
++    private SwitchModCache.Entry? SwitchEntry;
++
+ 
+     /*********
+     ** Public methods
+@@ -66,6 +78,13 @@ internal class AssemblyLoader : IDisposable
+         this.Monitor = monitor;
+         this.RewriteMods = rewriteMods;
+         this.LogTechnicalDetailsForBrokenMods = logTechnicalDetailsForBrokenMods;
++        this.SwitchCache = new SwitchModCache(monitor, paranoidMode, rewriteMods, logTechnicalDetailsForBrokenMods);
++        this.SwitchPrepare = () => this.Prepare(targetPlatform, monitor, paranoidMode, logTechnicalDetailsForBrokenMods);
++    }
++
++    /// <summary>Switch 2: the rest of the constructor, which takes a while and isn't needed if all mods are in the cache.</summary>
++    private void Prepare(Platform targetPlatform, IMonitor monitor, bool paranoidMode, bool logTechnicalDetailsForBrokenMods)
++    {
+         this.AssemblyMap = this.TrackForDisposal(Constants.GetAssemblyMap(targetPlatform));
+ 
+         // init resolver
+@@ -110,6 +129,13 @@ internal class AssemblyLoader : IDisposable
+     /// <exception cref="IncompatibleInstructionException">An incompatible CIL instruction was found while rewriting the assembly.</exception>
+     public Assembly Load(IModMetadata mod, FileInfo assemblyFile, bool assumeCompatible)
+     {
++        // Switch 2: use the result from an earlier start
++        ulong key = this.SwitchCache.NextKey(assemblyFile, assumeCompatible);
++        if (this.SwitchCache.Get(assemblyFile, key) is { } kept && this.SwitchLoad(mod, assemblyFile, kept) is { } keptAssembly)
++            return keptAssembly;
++        this.SwitchEnsurePrepared();
++        this.SwitchEntry = new SwitchModCache.Entry();
++
+         // get referenced local assemblies
+         AssemblyParseResult[] assemblies;
+         {
+@@ -140,7 +166,10 @@ internal class AssemblyLoader : IDisposable
+         foreach (AssemblyParseResult assembly in assemblies)
+         {
+             if (!assembly.HasDefinition)
++            {
++                this.SwitchEntry.AlreadyLoaded.Add(Path.GetFileNameWithoutExtension(assembly.File.Name));
+                 continue;
++            }
+ 
+             // rewrite assembly
+             bool changed = this.RewriteAssembly(mod, assembly.Definition, loggedMessages, logPrefix: "      ");
+@@ -153,7 +182,7 @@ internal class AssemblyLoader : IDisposable
+                     this.Monitor.LogOnce(loggedMessages, $"      Broken code in {assembly.File.Name}: reference to missing assembly '{reference.FullName}'.");
+                     if (!assumeCompatible)
+                         throw new IncompatibleInstructionException($"Found a reference to missing assembly '{reference.FullName}' while loading assembly {assembly.File.Name}.");
+-                    mod.SetWarning(ModWarning.BrokenCodeLoaded);
++                    this.SwitchSetWarning(mod, ModWarning.BrokenCodeLoaded);
+                     break;
+                 }
+             }
+@@ -169,13 +198,16 @@ internal class AssemblyLoader : IDisposable
+                 using MemoryStream outSymbolStream = new();
+                 assembly.Definition.Write(outAssemblyStream, new WriterParameters { WriteSymbols = true, SymbolStream = outSymbolStream, SymbolWriterProvider = this.SymbolWriterProvider });
+                 byte[] bytes = outAssemblyStream.ToArray();
+-                lastAssembly = Assembly.Load(bytes, outSymbolStream.ToArray());
++                byte[] symbols = outSymbolStream.ToArray();
++                lastAssembly = Assembly.Load(bytes, symbols);
++                this.SwitchEntry.Dlls.Add(new SwitchModCache.Dll(assembly.Definition.Name.Name, assembly.File.Name, bytes, symbols));
+             }
+             else
+             {
+                 if (!oneAssembly)
+                     this.Monitor.Log($"      Loading assembly '{assembly.File.Name}'...");
+                 lastAssembly = Assembly.UnsafeLoadFrom(assembly.File.FullName);
++                this.SwitchEntry.Dlls.Add(new SwitchModCache.Dll(assembly.Definition.Name.Name, assembly.File.Name, null, null));
+             }
+ 
+             // track loaded assembly for definition resolution
+@@ -186,10 +218,74 @@ internal class AssemblyLoader : IDisposable
+         if (!assumeCompatible && mod.Warnings.HasFlag(ModWarning.BrokenCodeLoaded))
+             throw new IncompatibleInstructionException();
+ 
++        // Switch 2: keep the result
++        this.SwitchEntry.Messages.AddRange(loggedMessages);
++        this.SwitchEntry.AlreadyLoaded.RemoveAll(name => this.SwitchEntry.Dlls.Any(p => p.Name == name)); // one of the mod's own, which two others refer to
++        this.SwitchCache.Put(assemblyFile, key, this.SwitchEntry);
++
+         // last assembly loaded is the root
+         return lastAssembly!;
+     }
+ 
++    /// <summary>Switch 2: load a mod with the result from an earlier start.</summary>
++    /// <param name="mod">The mod for which the assembly is being loaded.</param>
++    /// <param name="assemblyFile">The assembly file.</param>
++    /// <param name="entry">The result.</param>
++    /// <returns>Returns the mod's main assembly, or <c>null</c> to load it the usual way.</returns>
++    private Assembly? SwitchLoad(IModMetadata mod, FileInfo assemblyFile, SwitchModCache.Entry entry)
++    {
++        Assembly? lastAssembly = null;
++        try
++        {
++            foreach (SwitchModCache.Dll dll in entry.Dlls)
++            {
++                lastAssembly = dll.Code != null
++                    ? Assembly.Load(dll.Code, dll.Symbols)
++                    : Assembly.UnsafeLoadFrom(Path.Combine(assemblyFile.DirectoryName!, dll.FileName));
++            }
++        }
++        catch (Exception ex)
++        {
++            this.SwitchCache.Remove(assemblyFile);
++            this.Monitor.Log($"      mod cache: couldn't load {assemblyFile.Name}: {ex.Message}");
++            if (lastAssembly != null)
++                throw; // part of it is loaded already
++            return null;
++        }
++
++        foreach (SwitchModCache.Dll dll in entry.Dlls)
++            this.SwitchUnread.Add((assemblyFile.DirectoryName!, dll.Code != null ? dll with { Symbols = null } : dll));
++        foreach (string message in entry.Messages)
++            this.Monitor.Log(message);
++        mod.SetWarning(entry.Warnings);
++        return lastAssembly;
++    }
++
++    /// <summary>Switch 2: get ready to load a mod the usual way. The definitions of mods which came from the cache are read now, since this one can refer to them.</summary>
++    private void SwitchEnsurePrepared()
++    {
++        if (this.SwitchPrepare != null)
++        {
++            this.SwitchPrepare();
++            this.SwitchPrepare = null;
++        }
++
++        foreach ((string folder, SwitchModCache.Dll dll) in this.SwitchUnread)
++        {
++            Stream stream = this.TrackForDisposal(new MemoryStream(dll.Code ?? File.ReadAllBytes(Path.Combine(folder, dll.FileName))));
++            this.AssemblyDefinitionResolver.Add(this.TrackForDisposal(AssemblyDefinition.ReadAssembly(stream, new ReaderParameters(ReadingMode.Deferred) { AssemblyResolver = this.AssemblyDefinitionResolver, InMemory = true })));
++        }
++        this.SwitchUnread.Clear();
++    }
++
++    /// <summary>Switch 2: set a warning for the mod being loaded.</summary>
++    private void SwitchSetWarning(IModMetadata mod, ModWarning warning)
++    {
++        mod.SetWarning(warning);
++        if (this.SwitchEntry != null)
++            this.SwitchEntry.Warnings |= warning;
++    }
++
+     /// <summary>Get whether an assembly is loaded.</summary>
+     /// <param name="reference">The assembly name reference.</param>
+     public bool IsAssemblyLoaded(AssemblyNameReference reference)
+@@ -226,6 +322,8 @@ internal class AssemblyLoader : IDisposable
+     {
+         foreach (IDisposable instance in this.Disposables)
+             instance.Dispose();
++        if (this.SwitchCache.Enabled)
++            this.Monitor.Log($"Mod cache: {this.SwitchCache.Hits} mods loaded as kept from an earlier start, {this.SwitchCache.Misses} checked by SMAPI.");
+     }
+ 
+ 
+@@ -431,37 +529,37 @@ internal class AssemblyLoader : IDisposable
+ 
+             case InstructionHandleResult.NotCompatible:
+                 template = $"{logPrefix}Broken code in {filename}: $phrase.";
+-                mod.SetWarning(ModWarning.BrokenCodeLoaded);
++                this.SwitchSetWarning(mod, ModWarning.BrokenCodeLoaded);
+                 break;
+ 
+             case InstructionHandleResult.DetectedGamePatch:
+                 template = $"{logPrefix}Detected game patcher in assembly {filename}."; // no need for phrase, which would confusingly be 'Harmony 1.x' here
+-                mod.SetWarning(ModWarning.PatchesGame);
++                this.SwitchSetWarning(mod, ModWarning.PatchesGame);
+                 break;
+ 
+             case InstructionHandleResult.DetectedSaveSerializer:
+                 template = $"{logPrefix}Detected possible save serializer change ($phrase) in assembly {filename}.";
+-                mod.SetWarning(ModWarning.ChangesSaveSerializer);
++                this.SwitchSetWarning(mod, ModWarning.ChangesSaveSerializer);
+                 break;
+ 
+             case InstructionHandleResult.DetectedUnvalidatedUpdateTick:
+                 template = $"{logPrefix}Detected reference to $phrase in assembly {filename}.";
+-                mod.SetWarning(ModWarning.UsesUnvalidatedUpdateTick);
++                this.SwitchSetWarning(mod, ModWarning.UsesUnvalidatedUpdateTick);
+                 break;
+ 
+             case InstructionHandleResult.DetectedConsoleAccess:
+                 template = $"{logPrefix}Detected direct console access ($phrase) in assembly {filename}.";
+-                mod.SetWarning(ModWarning.AccessesConsole);
++                this.SwitchSetWarning(mod, ModWarning.AccessesConsole);
+                 break;
+ 
+             case InstructionHandleResult.DetectedFilesystemAccess:
+                 template = $"{logPrefix}Detected filesystem access ($phrase) in assembly {filename}.";
+-                mod.SetWarning(ModWarning.AccessesFilesystem);
++                this.SwitchSetWarning(mod, ModWarning.AccessesFilesystem);
+                 break;
+ 
+             case InstructionHandleResult.DetectedShellAccess:
+                 template = $"{logPrefix}Detected shell or process access ($phrase) in assembly {filename}.";
+-                mod.SetWarning(ModWarning.AccessesShell);
++                this.SwitchSetWarning(mod, ModWarning.AccessesShell);
+                 break;
+ 
+             case InstructionHandleResult.None:
+diff --git a/src/SMAPI/Framework/ModLoading/SwitchModCache.cs b/src/SMAPI/Framework/ModLoading/SwitchModCache.cs
+new file mode 100644
+index 0000000..0f55e7e
+--- /dev/null
++++ b/src/SMAPI/Framework/ModLoading/SwitchModCache.cs
+@@ -0,0 +1,290 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Numerics;
++using System.Reflection;
++using System.Runtime.InteropServices;
++using System.Text;
++using Mono.Cecil;
++using StardewModdingAPI.Toolkit.Framework.ModData;
++
++namespace StardewModdingAPI.Framework.ModLoading;
++
++/// <summary>Switch 2: what <see cref="AssemblyLoader"/> made of each mod's DLLs, kept on the SD card.</summary>
++/// <remarks>
++/// SMAPI reads every mod DLL with Mono.Cecil at each start, checks each instruction and rewrites what
++/// the current game needs: about 13 s on the console with a big mod pack, always with the same result.
++///
++/// That result depends on the mod's DLLs, on the mods loaded before it (it can refer to them), on the
++/// game, SMAPI and their libraries, and on a few settings. The key is a hash of all that, with the
++/// contents of the files and not their dates. So after a change to a mod, that mod and the ones
++/// loaded after it are checked again by SMAPI once. Mods which fail to load are never kept.
++///
++/// The files are in /switch/stardew/cache/mods, one per mod. no_mod_cache.txt in the game folder
++/// turns this off.
++/// </remarks>
++internal class SwitchModCache
++{
++    /// <summary>One DLL of a mod, in the order they're loaded.</summary>
++    /// <param name="Name">The assembly name.</param>
++    /// <param name="FileName">The name of the file in the mod folder.</param>
++    /// <param name="Code">The rewritten DLL, or <c>null</c> if the mod's own file is used as it is.</param>
++    /// <param name="Symbols">The rewritten DLL's debug symbols.</param>
++    internal record Dll(string Name, string FileName, byte[]? Code, byte[]? Symbols);
++
++    /// <summary>The result for one mod.</summary>
++    internal class Entry
++    {
++        /// <summary>The DLLs to load, dependencies first.</summary>
++        public List<Dll> Dlls { get; } = [];
++
++        /// <summary>The DLLs in the mod folder which weren't loaded since another mod, SMAPI or the game had them.</summary>
++        public List<string> AlreadyLoaded { get; } = [];
++
++        /// <summary>The messages logged.</summary>
++        public List<string> Messages { get; } = [];
++
++        /// <summary>The warnings set for the mod.</summary>
++        public ModWarning Warnings { get; set; }
++    }
++
++    /// <summary>Bump when the files or the key change.</summary>
++    private const int FormatVersion = 1;
++
++    private static readonly string CacheDir = Path.Combine(EarlyConstants.GamePath, "cache", "mods");
++
++    private readonly IMonitor Monitor;
++    private readonly HashSet<Assembly> SeenAssemblies = [];
++    private readonly HashSet<string> LoadedNames = [];
++
++    /// <summary>The hash of everything so far that the next mod's result can depend on.</summary>
++    private ulong Chain;
++
++    /// <summary>Whether the cache is used.</summary>
++    public bool Enabled { get; private set; }
++
++    public int Hits, Misses;
++
++    public SwitchModCache(IMonitor monitor, params bool[] settings)
++    {
++        this.Monitor = monitor;
++        this.Enabled = !File.Exists(Path.Combine(EarlyConstants.GamePath, "no_mod_cache.txt"));
++        if (!this.Enabled)
++            return;
++        try
++        {
++            StringBuilder text = new($"{SwitchModCache.FormatVersion}|{string.Join(",", settings)}");
++
++            // each build of a DLL has its own ID
++            foreach (Assembly assembly in new[] { typeof(SCore).Assembly, typeof(IManifest).Assembly, typeof(ModWarning).Assembly, typeof(StardewValley.Game1).Assembly, typeof(Microsoft.Xna.Framework.Vector2).Assembly, typeof(xTile.Map).Assembly, typeof(HarmonyLib.Harmony).Assembly, typeof(AssemblyDefinition).Assembly, typeof(object).Assembly })
++                text.Append($"|{assembly.FullName} {assembly.ManifestModule.ModuleVersionId}");
++
++            // the other libraries a mod can refer to
++            foreach (string folder in new[] { Constants.GamePath, Constants.InternalFilesPath })
++            {
++                foreach (FileInfo file in new DirectoryInfo(folder).GetFiles("*.dll").OrderBy(p => p.Name, StringComparer.Ordinal))
++                    text.Append($"|{file.Name} {file.Length}");
++            }
++            this.Chain = SwitchModCache.Hash(Encoding.UTF8.GetBytes(text.ToString()), 14695981039346656037UL);
++        }
++        catch (Exception ex)
++        {
++            this.TurnOff(ex);
++        }
++    }
++
++    /// <summary>Get the key for the next mod. This must be called once for each mod, in the order they're loaded.</summary>
++    /// <param name="assemblyFile">The mod's main DLL.</param>
++    /// <param name="assumeCompatible">Whether to load the mod even if it has broken code.</param>
++    public ulong NextKey(FileInfo assemblyFile, bool assumeCompatible)
++    {
++        if (!this.Enabled)
++            return 0;
++        try
++        {
++            ulong key = SwitchModCache.Hash(Encoding.UTF8.GetBytes($"{assemblyFile.FullName}|{assumeCompatible}"), this.Chain);
++            if (assemblyFile.Directory?.Exists is true)
++            {
++                foreach (FileInfo file in assemblyFile.Directory.GetFiles().OrderBy(p => p.Name, StringComparer.Ordinal))
++                {
++                    if (file.Extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) || file.Extension.Equals(".pdb", StringComparison.OrdinalIgnoreCase))
++                    {
++                        key = SwitchModCache.Hash(Encoding.UTF8.GetBytes(file.Name), key);
++                        key = SwitchModCache.Hash(File.ReadAllBytes(file.FullName), key);
++                    }
++                }
++            }
++            return this.Chain = key;
++        }
++        catch (Exception ex)
++        {
++            this.TurnOff(ex);
++            return 0;
++        }
++    }
++
++    /// <summary>Get the kept result for a mod, or <c>null</c> if there's none that can be used.</summary>
++    /// <param name="assemblyFile">The mod's main DLL.</param>
++    /// <param name="key">The key from <see cref="NextKey"/>.</param>
++    public Entry? Get(FileInfo assemblyFile, ulong key)
++    {
++        if (!this.Enabled)
++            return null;
++
++        Entry? entry = null;
++        try
++        {
++            string path = SwitchModCache.GetPath(assemblyFile);
++            if (File.Exists(path))
++                entry = SwitchModCache.Read(File.ReadAllBytes(path), key);
++            if (entry != null)
++            {
++                HashSet<string> loaded = this.GetLoadedNames();
++                if (entry.Dlls.Any(p => loaded.Contains(p.Name)) || entry.AlreadyLoaded.Any(p => !loaded.Contains(p)))
++                    entry = null;
++            }
++        }
++        catch (Exception ex)
++        {
++            this.Monitor.Log($"      mod cache: couldn't use the kept copy of {assemblyFile.Name}: {ex.Message}");
++            entry = null;
++        }
++        if (entry != null)
++            this.Hits++;
++        else
++            this.Misses++;
++        return entry;
++    }
++
++    /// <summary>Keep the result for a mod.</summary>
++    /// <param name="assemblyFile">The mod's main DLL.</param>
++    /// <param name="key">The key from <see cref="NextKey"/>.</param>
++    /// <param name="entry">The result.</param>
++    public void Put(FileInfo assemblyFile, ulong key, Entry entry)
++    {
++        if (!this.Enabled)
++            return;
++        try
++        {
++            Directory.CreateDirectory(SwitchModCache.CacheDir);
++            string path = SwitchModCache.GetPath(assemblyFile), temp = path + ".tmp";
++            File.WriteAllBytes(temp, SwitchModCache.Write(key, entry));
++            File.Move(temp, path, overwrite: true);
++        }
++        catch (Exception ex)
++        {
++            this.Monitor.Log($"      mod cache: couldn't keep {assemblyFile.Name}: {ex.Message}");
++        }
++    }
++
++    /// <summary>Forget the kept result for a mod.</summary>
++    /// <param name="assemblyFile">The mod's main DLL.</param>
++    public void Remove(FileInfo assemblyFile)
++    {
++        try
++        {
++            File.Delete(SwitchModCache.GetPath(assemblyFile));
++        }
++        catch
++        {
++            // it'll fail again next time
++        }
++    }
++
++    /// <summary>Get the names of the assemblies loaded now.</summary>
++    private HashSet<string> GetLoadedNames()
++    {
++        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
++        {
++            if (this.SeenAssemblies.Add(assembly) && assembly.GetName().Name is { } name)
++                this.LoadedNames.Add(name);
++        }
++        return this.LoadedNames;
++    }
++
++    private void TurnOff(Exception ex)
++    {
++        this.Enabled = false;
++        this.Monitor.Log($"mod cache: not used in this start: {ex.Message}");
++    }
++
++    private static string GetPath(FileInfo assemblyFile)
++    {
++        return Path.Combine(SwitchModCache.CacheDir, $"{Path.GetFileNameWithoutExtension(assemblyFile.Name)}-{SwitchModCache.Hash(Encoding.UTF8.GetBytes(assemblyFile.FullName), 1099511628211UL):x16}.bin");
++    }
++
++    /// <summary>The file: the key, a hash of the rest, and the rest.</summary>
++    internal static byte[] Write(ulong key, Entry entry)
++    {
++        using MemoryStream stream = new();
++        using BinaryWriter writer = new(stream, Encoding.UTF8);
++        writer.Write(key);
++        writer.Write(0UL);
++        writer.Write((int)entry.Warnings);
++        writer.Write(entry.Messages.Count);
++        foreach (string message in entry.Messages)
++            writer.Write(message);
++        writer.Write(entry.AlreadyLoaded.Count);
++        foreach (string name in entry.AlreadyLoaded)
++            writer.Write(name);
++        writer.Write(entry.Dlls.Count);
++        foreach (Dll dll in entry.Dlls)
++        {
++            writer.Write(dll.Name);
++            writer.Write(dll.FileName);
++            writer.Write(dll.Code?.Length ?? -1);
++            if (dll.Code != null)
++            {
++                writer.Write(dll.Symbols!.Length);
++                writer.Write(dll.Code);
++                writer.Write(dll.Symbols);
++            }
++        }
++        writer.Flush();
++        byte[] bytes = stream.ToArray();
++        BitConverter.TryWriteBytes(bytes.AsSpan(8), SwitchModCache.Hash(bytes.AsSpan(16), key));
++        return bytes;
++    }
++
++    /// <summary>Read a file, or <c>null</c> if it's for another key or damaged.</summary>
++    internal static Entry? Read(byte[] bytes, ulong key)
++    {
++        if (bytes.Length < 16 || BitConverter.ToUInt64(bytes, 0) != key || BitConverter.ToUInt64(bytes, 8) != SwitchModCache.Hash(bytes.AsSpan(16), key))
++            return null;
++
++        using BinaryReader reader = new(new MemoryStream(bytes, 16, bytes.Length - 16), Encoding.UTF8);
++        Entry entry = new() { Warnings = (ModWarning)reader.ReadInt32() };
++        for (int i = reader.ReadInt32(); i > 0; i--)
++            entry.Messages.Add(reader.ReadString());
++        for (int i = reader.ReadInt32(); i > 0; i--)
++            entry.AlreadyLoaded.Add(reader.ReadString());
++        for (int i = reader.ReadInt32(); i > 0; i--)
++        {
++            string name = reader.ReadString(), fileName = reader.ReadString();
++            int length = reader.ReadInt32();
++            byte[]? code = null, symbols = null;
++            if (length >= 0)
++            {
++                int symbolLength = reader.ReadInt32();
++                code = reader.ReadBytes(length);
++                symbols = reader.ReadBytes(symbolLength);
++            }
++            entry.Dlls.Add(new Dll(name, fileName, code, symbols));
++        }
++        return entry.Dlls.Count > 0 ? entry : null;
++    }
++
++    /// <summary>A fast 64-bit hash, eight bytes at a time.</summary>
++    internal static ulong Hash(ReadOnlySpan<byte> bytes, ulong hash)
++    {
++        const ulong prime = 0x9E3779B97F4A7C15UL;
++        hash = (hash ^ (ulong)bytes.Length) * prime;
++        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(bytes);
++        foreach (ulong word in words)
++            hash = BitOperations.RotateLeft(hash ^ word, 29) * prime;
++        foreach (byte value in bytes[(words.Length * 8)..])
++            hash = BitOperations.RotateLeft(hash ^ value, 29) * prime;
++        return hash ^ (hash >> 32);
++    }
++}
 diff --git a/src/SMAPI/Framework/Monitor.cs b/src/SMAPI/Framework/Monitor.cs
 index 8e13ab1..5c2952a 100644
 --- a/src/SMAPI/Framework/Monitor.cs
@@ -916,7 +1494,7 @@ index 8e13ab1..5c2952a 100644
  
      /// <summary>Generate a message prefix for the current time.</summary>
 diff --git a/src/SMAPI/Framework/SCore.cs b/src/SMAPI/Framework/SCore.cs
-index 036ec76..5580cc1 100644
+index 036ec76..d3f9e2f 100644
 --- a/src/SMAPI/Framework/SCore.cs
 +++ b/src/SMAPI/Framework/SCore.cs
 @@ -185,6 +185,7 @@ internal class SCore : IDisposable
@@ -936,19 +1514,24 @@ index 036ec76..5580cc1 100644
  
          // validate platform
  #if SMAPI_FOR_WINDOWS
-@@ -257,6 +260,7 @@ internal class SCore : IDisposable
+@@ -256,7 +259,11 @@ internal class SCore : IDisposable
+             // we start this before initializing the game, in case content issues crash its initialization
              Task.Run(this.LogContentIntegrityIssues);
  
++            // Switch 2: read the Mods folder meanwhile
++            SwitchModScan.Start(this.ModsPath, this.Settings.UseCaseInsensitivePaths);
++
              // override game
 +            SwitchBootTiming.Mark(this.Monitor, "handlers set up; creating the game");
              this.Multiplayer = new SMultiplayer(this.Monitor, this.EventManager, this.Toolkit.JsonHelper, this.ModRegistry, this.OnModMessageReceived, this.Settings.LogNetworkTraffic);
              SGame.CreateContentManagerImpl = this.CreateContentManager; // must be static since the game accesses it before the SGame constructor is called
              this.Game = new SGameRunner(
-@@ -282,10 +286,14 @@ internal class SCore : IDisposable
+@@ -282,10 +289,17 @@ internal class SCore : IDisposable
                  onGameExiting: this.OnGameExiting
              );
              GameRunner.instance = this.Game;
 +            SwitchBootTiming.Mark(this.Monitor, "game created");
++            SwitchBootTiming.Progress(1);
  
              // fix Harmony for mods
              if (this.Settings.FixHarmony)
@@ -956,10 +1539,12 @@ index 036ec76..5580cc1 100644
                  MiniMonoModHotfix.Apply();
 +                SwitchBootTiming.Mark(this.Monitor, "Harmony hotfix applied");
 +            }
++            SwitchTileMemory.Apply(this.Monitor);
++            SwitchBootTiming.Mark(this.Monitor, "tile memory changes made");
  
              // set window titles
              this.UpdateWindowTitles();
-@@ -305,6 +313,7 @@ internal class SCore : IDisposable
+@@ -305,6 +319,7 @@ internal class SCore : IDisposable
          this.UpdateWindowTitles();
  
          // start game
@@ -967,7 +1552,7 @@ index 036ec76..5580cc1 100644
          this.Monitor.Log("Waiting for game to launch...", LogLevel.Debug);
          try
          {
-@@ -410,6 +419,8 @@ internal class SCore : IDisposable
+@@ -410,16 +425,21 @@ internal class SCore : IDisposable
              return;
          }
  
@@ -976,7 +1561,24 @@ index 036ec76..5580cc1 100644
          // init TMX support
          xTile.Format.FormatManager.Instance.RegisterMapFormat(new TMXTile.TMXFormat(Game1.tileSize / Game1.pixelZoom, Game1.tileSize / Game1.pixelZoom, Game1.pixelZoom, Game1.pixelZoom));
  
-@@ -438,6 +449,8 @@ internal class SCore : IDisposable
+         // load mod data
+-        ModToolkit toolkit = new();
+-        ModDatabase modDatabase = toolkit.GetModDatabase(Constants.ApiMetadataPath);
++        SwitchModScan? scan = SwitchModScan.Take(this.Monitor);
++        ModToolkit toolkit = scan?.Toolkit ?? new();
++        ModDatabase modDatabase = scan?.Database ?? toolkit.GetModDatabase(Constants.ApiMetadataPath);
+ 
+         // load 'malicious mods' blacklist
+-        ModBlacklist? modBlacklist = null;
+-        if (File.Exists(Constants.ApiBlacklistFetchedPath) && File.GetLastWriteTimeUtc(Constants.ApiBlacklistFetchedPath) > File.GetLastWriteTimeUtc(Constants.ApiBlacklistPath))
++        ModBlacklist? modBlacklist = scan?.Blacklist;
++        if (scan != null)
++            Constants.ApiBlacklistActualPath = scan.BlacklistPath;
++        else if (File.Exists(Constants.ApiBlacklistFetchedPath) && File.GetLastWriteTimeUtc(Constants.ApiBlacklistFetchedPath) > File.GetLastWriteTimeUtc(Constants.ApiBlacklistPath))
+         {
+             try
+             {
+@@ -438,12 +458,14 @@ internal class SCore : IDisposable
              Constants.ApiBlacklistActualPath = Constants.ApiBlacklistPath;
          }
  
@@ -985,7 +1587,14 @@ index 036ec76..5580cc1 100644
          // check for malicious loose files
          this.Monitor.Log("Scanning for malicious files...");
          {
-@@ -459,6 +472,7 @@ internal class SCore : IDisposable
+             bool foundMaliciousFiles = false;
+ 
+-            foreach ((string filePath, LooseFileBlacklistEntryModel match) in modBlacklist.CheckLooseFiles(this.ModsPath))
++            foreach ((string filePath, LooseFileBlacklistEntryModel match) in scan?.MaliciousFiles ?? modBlacklist.CheckLooseFiles(this.ModsPath))
+             {
+                 foundMaliciousFiles = true;
+ 
+@@ -459,6 +481,7 @@ internal class SCore : IDisposable
  
          // load mods
          {
@@ -993,16 +1602,18 @@ index 036ec76..5580cc1 100644
              this.Monitor.Log("Loading mod metadata...", LogLevel.Debug);
              ModResolver resolver = new();
  
-@@ -479,6 +493,8 @@ internal class SCore : IDisposable
-             // load manifests
-             IModMetadata[] mods = resolver.ReadManifests(toolkit, this.ModsPath, modBlacklist, modDatabase, useCaseInsensitiveFilePaths: this.Settings.UseCaseInsensitivePaths).ToArray();
+@@ -477,7 +500,9 @@ internal class SCore : IDisposable
+             }
  
-+            SwitchBootTiming.Mark(this.Monitor, $"{mods.Length} manifests read");
+             // load manifests
+-            IModMetadata[] mods = resolver.ReadManifests(toolkit, this.ModsPath, modBlacklist, modDatabase, useCaseInsensitiveFilePaths: this.Settings.UseCaseInsensitivePaths).ToArray();
++            IModMetadata[] mods = scan?.Mods ?? resolver.ReadManifests(toolkit, this.ModsPath, modBlacklist, modDatabase, useCaseInsensitiveFilePaths: this.Settings.UseCaseInsensitivePaths).ToArray();
 +
++            SwitchBootTiming.Mark(this.Monitor, $"{mods.Length} manifests read");
+ 
              // filter out ignored mods
              foreach (IModMetadata mod in mods.Where(p => p.IsIgnored))
-                 this.Monitor.Log($"  Skipped {mod.GetRelativePathWithRoot()} (folder name starts with a dot).");
-@@ -508,6 +524,7 @@ internal class SCore : IDisposable
+@@ -508,6 +533,7 @@ internal class SCore : IDisposable
  
              // load mods
              mods = resolver.ProcessDependencies(mods, modDatabase).ToArray();
@@ -1010,7 +1621,15 @@ index 036ec76..5580cc1 100644
              this.LoadMods(mods, this.Toolkit.JsonHelper, this.ContentCore, modDatabase);
  
              // check for software likely to cause issues
-@@ -1881,6 +1898,8 @@ internal class SCore : IDisposable
+@@ -1118,6 +1144,7 @@ internal class SCore : IDisposable
+ 
+                     if (events.GameLaunched.HasListeners)
+                         events.GameLaunched.Raise(new GameLaunchedEventArgs());
++                    SwitchBootTiming.Progress(5);
+                 }
+ 
+                 // preloaded
+@@ -1881,6 +1908,8 @@ internal class SCore : IDisposable
          }
  
          // validate all content files
@@ -1019,7 +1638,7 @@ index 036ec76..5580cc1 100644
          List<string>? modifiedFiles = null;
          using (MD5 md5 = MD5.Create())
          {
-@@ -1901,6 +1920,7 @@ internal class SCore : IDisposable
+@@ -1901,6 +1930,7 @@ internal class SCore : IDisposable
                  }
              }
          }
@@ -1027,15 +1646,31 @@ index 036ec76..5580cc1 100644
  
          // log missing files
          if (hashes.Count > 0)
-@@ -1985,6 +2005,7 @@ internal class SCore : IDisposable
+@@ -1961,8 +1991,10 @@ internal class SCore : IDisposable
+             IInterfaceProxyFactory proxyFactory = new InterfaceProxyFactory();
+ 
+             // load mods
++            int switchDone = 0;
+             foreach (IModMetadata mod in mods)
+             {
++                SwitchBootTiming.Progress(2, switchDone++, mods.Length);
+                 if (!this.TryLoadMod(mod, mods, modAssemblyLoader, proxyFactory, jsonHelper, contentCore, modDatabase, suppressUpdateChecks, out ModFailReason? failReason, out string? errorPhrase, out string? errorDetails))
+                 {
+                     mod.SetStatus(ModMetadataStatus.Failed, failReason.Value, errorPhrase, errorDetails);
+@@ -1985,9 +2017,12 @@ internal class SCore : IDisposable
          this.ReloadTranslations(loaded);
  
          // initialize loaded non-content-pack mods
 +        SwitchBootTiming.Mark(this.Monitor, "mod assemblies loaded (and rewritten)");
          this.Monitor.Log("Launching mods...", LogLevel.Debug);
++        int switchLaunched = 0;
          foreach (IModMetadata metadata in loadedMods)
          {
-@@ -2035,6 +2056,7 @@ internal class SCore : IDisposable
++            SwitchBootTiming.Progress(3, switchLaunched++, loadedMods.Length);
+             IMod mod =
+                 metadata.Mod
+                 ?? throw new InvalidOperationException($"The '{metadata.DisplayName}' mod is not initialized correctly."); // should never happen, but avoids nullability warnings
+@@ -2035,6 +2070,7 @@ internal class SCore : IDisposable
          this.ModRegistry.AreAllModsInitialized = true;
  
          this.Monitor.Log("Mods loaded and ready!", LogLevel.Debug);
@@ -1524,10 +2159,10 @@ index 0000000..e4308d3
 +}
 diff --git a/src/SMAPI/Framework/SwitchBootTiming.cs b/src/SMAPI/Framework/SwitchBootTiming.cs
 new file mode 100644
-index 0000000..b43bff2
+index 0000000..599ef07
 --- /dev/null
 +++ b/src/SMAPI/Framework/SwitchBootTiming.cs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,56 @@
 +using System;
 +using System.Runtime.InteropServices;
 +
@@ -1538,6 +2173,30 @@ index 0000000..b43bff2
 +{
 +    [DllImport("Switch2Host", EntryPoint = "uptime_ms")]
 +    private static extern long HostUptimeMs();
++
++    [DllImport("Switch2Host", EntryPoint = "boot_progress")]
++    private static extern void HostBootProgress(int stage, int done, int total);
++
++    /// <summary>Whether the host has the loading screen's progress bar.</summary>
++    private static bool HasProgress = true;
++
++    /// <summary>Move the loading screen's progress bar (host/source-mg/boot_progress.c has the stages).</summary>
++    /// <param name="stage">The loading stage.</param>
++    /// <param name="done">How many of the stage's steps are done.</param>
++    /// <param name="total">How many steps the stage has, or 0 if that's not known.</param>
++    public static void Progress(int stage, int done = 0, int total = 0)
++    {
++        if (!SwitchBootTiming.HasProgress)
++            return;
++        try
++        {
++            SwitchBootTiming.HostBootProgress(stage, done, total);
++        }
++        catch
++        {
++            SwitchBootTiming.HasProgress = false;
++        }
++    }
 +
 +    /// <summary>The current stage stamp: "boot 12.345 s | main-thread JIT 8.1 s, 4512 methods | GC 3/1/0".</summary>
 +    public static string Stamp()
@@ -1637,5 +2296,290 @@ index 0000000..84c3355
 +        SwitchFrameTiming.TopName = null;
 +        SwitchFrameTiming.TopMs = 0;
 +        return result;
++    }
++}
+diff --git a/src/SMAPI/Framework/SwitchModScan.cs b/src/SMAPI/Framework/SwitchModScan.cs
+new file mode 100644
+index 0000000..0f5fac4
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchModScan.cs
+@@ -0,0 +1,95 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using StardewModdingAPI.Framework.ModLoading;
++using StardewModdingAPI.Internal;
++using StardewModdingAPI.Toolkit;
++using StardewModdingAPI.Toolkit.Framework.ModBlacklistData;
++using StardewModdingAPI.Toolkit.Framework.ModData;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: reads the mod database, the Mods folder and the manifests on a spare core while the game is being created, instead of after it.</summary>
++/// <remarks>
++/// Nothing is decided or logged here: SMAPI takes the results at the place where it would have done the same work, and waits
++/// for them there if needed. If anything goes wrong here, it does the work itself. no_early_mod_scan.txt in the game folder turns this off.
++/// </remarks>
++internal class SwitchModScan
++{
++    public ModDatabase Database { get; init; } = default!;
++    public ModBlacklist Blacklist { get; init; } = default!;
++    public string BlacklistPath { get; init; } = default!;
++    public (string FilePath, LooseFileBlacklistEntryModel Match)[] MaliciousFiles { get; init; } = default!;
++    public ModToolkit Toolkit { get; init; } = default!;
++    public IModMetadata[] Mods { get; init; } = default!;
++    public double Seconds { get; init; } = default!;
++
++    private static Task<SwitchModScan>? Work;
++
++    /// <summary>Start reading.</summary>
++    /// <param name="modsPath">The mods folder.</param>
++    /// <param name="useCaseInsensitiveFilePaths">The SMAPI setting.</param>
++    public static void Start(string modsPath, bool useCaseInsensitiveFilePaths)
++    {
++        if (File.Exists(Path.Combine(EarlyConstants.GamePath, "no_early_mod_scan.txt")))
++            return;
++
++        TaskCompletionSource<SwitchModScan> source = new(TaskCreationOptions.RunContinuationsAsynchronously);
++        SwitchModScan.Work = source.Task;
++        new Thread(() =>
++        {
++            try
++            {
++                source.SetResult(SwitchModScan.Read(modsPath, useCaseInsensitiveFilePaths));
++            }
++            catch (Exception ex)
++            {
++                source.SetException(ex);
++            }
++        }, 4 * 1024 * 1024)
++        { IsBackground = true, Name = "SMAPI early mod scan" }.Start();
++    }
++
++    /// <summary>Get the results once they're ready, or <c>null</c> to do the work the usual way.</summary>
++    /// <param name="monitor">For trace messages.</param>
++    public static SwitchModScan? Take(IMonitor monitor)
++    {
++        Task<SwitchModScan>? work = SwitchModScan.Work;
++        SwitchModScan.Work = null;
++        if (work == null)
++            return null;
++        try
++        {
++            Stopwatch timer = Stopwatch.StartNew();
++            SwitchModScan scan = work.GetAwaiter().GetResult();
++            monitor.Log($"Mods folder read on a spare core in {scan.Seconds:0.0} s; waited {timer.Elapsed.TotalSeconds:0.0} s for it.");
++            return scan;
++        }
++        catch (Exception ex)
++        {
++            monitor.Log($"Couldn't read the Mods folder early: {ex.GetLogSummary()}");
++            return null;
++        }
++    }
++
++    private static SwitchModScan Read(string modsPath, bool useCaseInsensitiveFilePaths)
++    {
++        Stopwatch timer = Stopwatch.StartNew();
++        ModToolkit toolkit = new();
++        ModDatabase database = toolkit.GetModDatabase(Constants.ApiMetadataPath);
++
++        // the newer of the two lists, as in SCore
++        string blacklistPath = File.Exists(Constants.ApiBlacklistFetchedPath) && File.GetLastWriteTimeUtc(Constants.ApiBlacklistFetchedPath) > File.GetLastWriteTimeUtc(Constants.ApiBlacklistPath)
++            ? Constants.ApiBlacklistFetchedPath
++            : Constants.ApiBlacklistPath;
++        ModBlacklist blacklist = toolkit.GetModBlacklist(blacklistPath);
++
++        (string, LooseFileBlacklistEntryModel)[] malicious = blacklist.CheckLooseFiles(modsPath).ToArray();
++        IModMetadata[] mods = new ModResolver().ReadManifests(toolkit, modsPath, blacklist, database, useCaseInsensitiveFilePaths).ToArray();
++        return new SwitchModScan { Toolkit = toolkit, Database = database, Blacklist = blacklist, BlacklistPath = blacklistPath, MaliciousFiles = malicious, Mods = mods, Seconds = timer.Elapsed.TotalSeconds };
++    }
++}
+diff --git a/src/SMAPI/Framework/SwitchTileMemory.cs b/src/SMAPI/Framework/SwitchTileMemory.cs
+new file mode 100644
+index 0000000..f2ed942
+--- /dev/null
++++ b/src/SMAPI/Framework/SwitchTileMemory.cs
+@@ -0,0 +1,178 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Reflection;
++using System.Reflection.Emit;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using HarmonyLib;
++using StardewValley;
++using xTile;
++using xTile.Dimensions;
++using xTile.Layers;
++using xTile.ObjectModel;
++using xTile.Tiles;
++
++namespace StardewModdingAPI.Framework;
++
++/// <summary>Switch 2: less memory per map tile. xTile makes an empty property dictionary (80 bytes) for every tile of every map, more than the tile itself (56 bytes), though few tiles have properties. Here a tile gets its dictionary when something first asks for it, and the game's checks that run over whole maps see a shared empty one instead. no_tile_memory.txt in the game folder turns this off.</summary>
++internal static class SwitchTileMemory
++{
++    /// <summary>What <see cref="OrEmpty"/> gives for a tile without properties. Only used in methods that just read.</summary>
++    private static readonly PropertyCollection Empty = new();
++
++    private static readonly FieldInfo Field = AccessTools.Field(typeof(Component), "m_propertyCollection");
++    private static readonly MethodInfo Getter = AccessTools.PropertyGetter(typeof(Component), nameof(Component.Properties));
++
++    /// <summary>Whether new tiles start without a dictionary.</summary>
++    private static bool Lazy;
++
++    /// <summary>Change xTile and the game. Must run before any map is made, since code compiled earlier may have the old methods built in.</summary>
++    public static void Apply(IMonitor monitor)
++    {
++        if (File.Exists(Path.Combine(EarlyConstants.GamePath, "no_tile_memory.txt")))
++            return;
++        try
++        {
++            if (Field == null || Getter == null)
++                throw new InvalidOperationException("xTile's Component isn't as expected");
++            Harmony harmony = new("SMAPI.SwitchTileMemory");
++            HarmonyMethod Own(string name) => new(AccessTools.Method(typeof(SwitchTileMemory), name));
++
++            // the getter first: once it's in place, a tile without a dictionary is fine
++            harmony.Patch(Getter, transpiler: Own(nameof(SwitchTileMemory.GetterTranspiler)));
++            harmony.Patch(AccessTools.Constructor(typeof(Component), new[] { typeof(string) }), transpiler: Own(nameof(SwitchTileMemory.ConstructorTranspiler)));
++
++            // if a direct call skips the new getter, it would get null
++            Lazy = true;
++            bool works = false;
++            try
++            {
++                works = SwitchTileMemory.Check();
++            }
++            finally
++            {
++                Lazy = works;
++            }
++            if (!works)
++            {
++                monitor.Log("Tile memory: the check failed, so tiles are made as usual.");
++                return;
++            }
++
++            // checks that run over whole maps
++            harmony.Patch(AccessTools.Method(typeof(GameLocation), nameof(GameLocation.doesTileHaveProperty)), transpiler: Own(nameof(SwitchTileMemory.ReadOnlyTranspiler)));
++            harmony.Patch(AccessTools.Method(typeof(GameLocation), nameof(GameLocation.updateDoors)), transpiler: Own(nameof(SwitchTileMemory.ReadOnlyTranspiler)));
++
++            // a tile index's property lookup starts with room for 12 names, but is asked for a few
++            ConstructorInfo? indexProperties = AccessTools.FirstConstructor(AccessTools.TypeByName("xTile.Tiles.TileIndexPropertyCollection"), _ => true);
++            if (indexProperties != null)
++                harmony.Patch(indexProperties, transpiler: Own(nameof(SwitchTileMemory.IndexTranspiler)));
++            monitor.Log("Tile memory: tiles get their property dictionary when it's first used.");
++        }
++        catch (Exception ex)
++        {
++            Lazy = false;
++            monitor.Log($"Tile memory: couldn't change everything, so tiles are made as usual: {ex}");
++        }
++    }
++
++    /// <summary>Make a tile and use its properties the way the game does, with the exact type known to the compiler.</summary>
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static bool Check()
++    {
++        Map map = new("check");
++        TileSheet sheet = new("sheet", map, "image", new Size(4, 4), new Size(16, 16));
++        map.AddTileSheet(sheet);
++        Layer layer = new("layer", map, new Size(2, 2), new Size(64, 64));
++        if (map.Properties == null || sheet.Properties == null || layer.Properties == null)
++            return false;
++
++        StaticTile tile = new(layer, sheet, BlendMode.Alpha, 1);
++        if (Field.GetValue(tile) != null)
++            return false; // the constructor wasn't changed
++        IPropertyCollection properties = tile.Properties;
++        if (properties == null)
++            return false;
++        properties["a"] = "b";
++        Tile asTile = tile;
++        return asTile.Properties.TryGetValue("a", out PropertyValue? value) && value == "b" && asTile.Properties.Count == 1;
++    }
++
++    /// <summary>The dictionary a component starts with.</summary>
++    private static PropertyCollection? Create(Component component)
++    {
++        return Lazy && component is Tile ? null : new PropertyCollection();
++    }
++
++    private static IPropertyCollection GetOrCreate(ref PropertyCollection? properties)
++    {
++        return Volatile.Read(ref properties) ?? SwitchTileMemory.CreateNow(ref properties);
++    }
++
++    private static IPropertyCollection CreateNow(ref PropertyCollection? properties)
++    {
++        PropertyCollection created = new();
++        return Interlocked.CompareExchange(ref properties, created, null) ?? created;
++    }
++
++    private static IPropertyCollection OrEmpty(PropertyCollection? properties)
++    {
++        return properties ?? Empty;
++    }
++
++    private static IEnumerable<CodeInstruction> GetterTranspiler(IEnumerable<CodeInstruction> instructions)
++    {
++        yield return new CodeInstruction(OpCodes.Ldarg_0);
++        yield return new CodeInstruction(OpCodes.Ldflda, Field);
++        yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(SwitchTileMemory), nameof(SwitchTileMemory.GetOrCreate)));
++        yield return new CodeInstruction(OpCodes.Ret);
++    }
++
++    private static IEnumerable<CodeInstruction> ConstructorTranspiler(IEnumerable<CodeInstruction> instructions)
++    {
++        ConstructorInfo made = AccessTools.Constructor(typeof(PropertyCollection), Type.EmptyTypes);
++        CodeInstruction[] code = instructions.ToArray();
++        if (code.Count(p => p.opcode == OpCodes.Newobj && made.Equals(p.operand)) != 1)
++            throw new InvalidOperationException("xTile's Component constructor isn't as expected");
++        foreach (CodeInstruction instruction in code)
++        {
++            if (instruction.opcode == OpCodes.Newobj && made.Equals(instruction.operand))
++            {
++                yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(instruction);
++                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(SwitchTileMemory), nameof(SwitchTileMemory.Create)));
++            }
++            else
++                yield return instruction;
++        }
++    }
++
++    /// <summary>For methods that only read properties: don't make a dictionary just to find it empty.</summary>
++    private static IEnumerable<CodeInstruction> ReadOnlyTranspiler(IEnumerable<CodeInstruction> instructions)
++    {
++        foreach (CodeInstruction instruction in instructions)
++        {
++            if (instruction.opcode == OpCodes.Callvirt && Getter.Equals(instruction.operand))
++            {
++                yield return new CodeInstruction(OpCodes.Ldfld, Field).MoveLabelsFrom(instruction);
++                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(SwitchTileMemory), nameof(SwitchTileMemory.OrEmpty)));
++            }
++            else
++                yield return instruction;
++        }
++    }
++
++    private static IEnumerable<CodeInstruction> IndexTranspiler(IEnumerable<CodeInstruction> instructions)
++    {
++        foreach (CodeInstruction instruction in instructions)
++        {
++            if (instruction.LoadsConstant(12))
++            {
++                instruction.opcode = OpCodes.Ldc_I4_0;
++                instruction.operand = null;
++            }
++            yield return instruction;
++        }
 +    }
 +}

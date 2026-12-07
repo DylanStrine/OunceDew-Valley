@@ -34,6 +34,7 @@
 #include "splash_data_default.h"
 #endif
 #include "splash_sound.h"
+#include "boot_progress.h"
 #include "xnb.h"
 
 // Unless the header is a picture of your own (SPLASH_PICTURE), the loading screen is water: the
@@ -70,11 +71,11 @@
 #define SPLASH_GRAD_DEG 40
 #endif
 
-typedef struct { const unsigned char *z; size_t zsize; int w, h; unsigned char *mask; } Text;
+typedef struct { const unsigned char *z; size_t zsize; int w, h; unsigned char *mask; const char *words; unsigned char *art; int art_w; } Text;
 static Text g_texts[3] = {
-    {splash_text0_z, sizeof splash_text0_z, SPLASH_TEXT0_W, SPLASH_TEXT0_H, NULL},
-    {splash_text1_z, sizeof splash_text1_z, SPLASH_TEXT1_W, SPLASH_TEXT1_H, NULL},
-    {splash_text2_z, sizeof splash_text2_z, SPLASH_TEXT2_W, SPLASH_TEXT2_H, NULL},
+    {splash_text0_z, sizeof splash_text0_z, SPLASH_TEXT0_W, SPLASH_TEXT0_H, NULL, "Starting up"},
+    {splash_text1_z, sizeof splash_text1_z, SPLASH_TEXT1_W, SPLASH_TEXT1_H, NULL, "Loading mods and game content"},
+    {splash_text2_z, sizeof splash_text2_z, SPLASH_TEXT2_W, SPLASH_TEXT2_H, NULL, "Loading game content"},
 };
 static unsigned char *g_bg; // RGB
 #ifdef SPLASH_TILED
@@ -97,6 +98,7 @@ static int g_tile_alpha;      // the tile's alpha if it's the same everywhere, e
 #define TILE_SPEED 14 // splash pixels a second, upward
 #define TILE_SPEED_X 5 // and to the left
 #endif
+#define BAND_H 112 // the darker band at the bottom, with the text and the bar
 static int g_smapi;
 
 static Framebuffer g_fb;
@@ -259,6 +261,62 @@ static int load_water_tile(void)
 }
 #endif
 
+// The status texts in the font of the game's menus, and the progress bar's look (boot_progress.c), both
+// from your copy of the game like the water. Without them: the texts in splash_data.h and a plain bar.
+#define FONT_XNB "sdmc:/switch/stardew/Content/Fonts/SpriteFont1.xnb"
+#define CURSORS_XNB "sdmc:/switch/stardew/Content/LooseSprites/Cursors.xnb"
+#define FONT_SRC 3 // the font's pixels are this big in its picture
+#define FONT_PX 2  // and on the splash: 3 on a 1080p screen, as in the game
+#define FONT_H 34
+
+// Writes a text (at *width pixels a row, FONT_H rows), or only measures it if out is NULL.
+static void write_text(const XnbFont *font, const char *words, unsigned char *out, int *width)
+{
+    float x = 0;
+    for (const char *c = words; *c; c++) {
+        const XnbLetter *l = &font->letters[*c - 32];
+        x += c == words ? (l->before > 0 ? l->before : 0) : font->spacing + l->before;
+        int left = (int)lround((x + l->left) * FONT_PX / FONT_SRC), top = l->top * FONT_PX / FONT_SRC;
+        for (int y = 0; out && y < l->h / FONT_SRC * FONT_PX; y++)
+            for (int k = 0; k < l->w / FONT_SRC * FONT_PX; k++) {
+                // the middle of the font's pixel
+                int sx = l->x + k / FONT_PX * FONT_SRC + 1, sy = l->y + y / FONT_PX * FONT_SRC + 1;
+                unsigned char a = font->alpha[(size_t)sy * font->width + sx];
+                if (a && left + k >= 0 && left + k < *width && top + y < FONT_H)
+                    out[(size_t)(top + y) * *width + left + k] = a;
+            }
+        x += l->wide + l->after;
+    }
+    if (!out)
+        *width = (int)ceil(x * FONT_PX / FONT_SRC);
+}
+
+static void load_lettering(void)
+{
+    u64 t0 = armGetSystemTick();
+    char why[96];
+    XnbFont font;
+    if (!xnb_load_font(FONT_XNB, &font, why, sizeof why))
+        fprintf(stderr, "splash: no lettering from SpriteFont1.xnb (%s)\n", why);
+    else
+        for (int i = 0; i < 3; i++) {
+            Text *t = &g_texts[i];
+            write_text(&font, t->words, NULL, &t->art_w);
+            t->art = t->art_w > 0 && t->art_w < SPLASH_W - 60 ? calloc((size_t)t->art_w, FONT_H) : NULL;
+            if (t->art)
+                write_text(&font, t->words, t->art, &t->art_w);
+        }
+    free(font.alpha);
+    unsigned char *sheet = NULL;
+    int w = 0, h = 0;
+    if (!xnb_load_texture(CURSORS_XNB, &sheet, &w, &h, why, sizeof why))
+        fprintf(stderr, "splash: no bar from Cursors.xnb (%s)\n", why);
+    else if (!boot_progress_art(sheet, w, h))
+        fprintf(stderr, "splash: no bar from Cursors.xnb (%dx%d)\n", w, h);
+    free(sheet);
+    fprintf(stderr, "splash: lettering and bar read in %.0f ms\n", armTicksToNs(armGetSystemTick() - t0) / 1e6);
+}
+
 static int decode(void)
 {
     if (g_bg)
@@ -313,6 +371,7 @@ static int decode(void)
         load_stuff();
     }
 #endif
+    load_lettering();
     g_bg = bg;
     return 1;
 }
@@ -328,6 +387,8 @@ static void release(void)
     for (int i = 0; i < 3; i++) {
         free(g_texts[i].mask);
         g_texts[i].mask = NULL;
+        free(g_texts[i].art);
+        g_texts[i].art = NULL;
     }
 }
 
@@ -379,7 +440,7 @@ static int tile_wobble(u64 row, u64 ms)
 // pixels (of the 1280x720 splash). They bounce one after the other.
 static void dot_state(int i, u64 t_ms, unsigned *level, int *raise)
 {
-    double phase = fmod(t_ms / 900.0 - i * 0.18, 1.0);
+    double phase = fmod(t_ms / 900.0 - i * 0.18 + 1.0, 1.0);
     double up = phase < 0.5 ? sin(phase * 2.0 * M_PI) : 0.0; // up and down in the first half
     *level = 110 + (unsigned)(145 * up);
     *raise = (int)(9 * up + 0.5);
@@ -390,8 +451,15 @@ static void text_place(int text, int *tx, int *ty, int *dots_x, int *dots_y)
 {
     const Text *t = &g_texts[text];
     const int dots_w = 3 * 14;
+    if (t->art) {
+        *tx = (SPLASH_W - t->art_w - 28) / 2;
+        *ty = SPLASH_H - 102;
+        *dots_x = *tx + t->art_w + 4;
+        *dots_y = *ty + 20; // on the line the letters stand on
+        return;
+    }
     *tx = (SPLASH_W - t->w - dots_w) / 2;
-    *ty = SPLASH_H - 45 - t->h / 2;
+    *ty = SPLASH_H - 55 - t->h / 2; // above the progress bar
     *dots_x = *tx + t->w + 6;
     *dots_y = *ty + t->h - 15;
 }
@@ -440,7 +508,7 @@ static void compose(u32 *dst, u32 stride, int y0, int text, int phase)
             for (int x = SPLASH_ART_X0; x < SPLASH_ART_X0 + SPLASH_ART_W; x++)
                 d[x] = rgba(s[x * 3], s[x * 3 + 1], s[x * 3 + 2]);
 #endif
-            if (y >= SPLASH_H - 90) // darker under the text
+            if (y >= SPLASH_H - BAND_H) // darker under the text
                 for (int x = 0; x < SPLASH_W; x++) {
                     u32 c = d[x];
                     d[x] = rgba((c & 0xFF) * 45 / 100, (c >> 8 & 0xFF) * 45 / 100, (c >> 16 & 0xFF) * 45 / 100);
@@ -457,7 +525,18 @@ static void compose(u32 *dst, u32 stride, int y0, int text, int phase)
     const Text *t = &g_texts[text];
     int tx, ty, dots_x, dots_y;
     text_place(text, &tx, &ty, &dots_x, &dots_y);
-    if (t->mask) {
+    if (t->art) {
+        // with the game's shadow: below, and below to the left
+        for (int pass = 0; pass < 3; pass++)
+            for (int y = 0; y < FONT_H; y++)
+                for (int x = 0; x < t->art_w; x++) {
+                    unsigned a = t->art[(size_t)y * t->art_w + x];
+                    if (!a)
+                        continue;
+                    u32 *p = &dst[(size_t)(ty + y + (pass < 2 ? FONT_PX : 0)) * stride + tx + x - (pass == 0 ? FONT_PX : 0)];
+                    blend(p, pass < 2 ? 0 : 255, pass < 2 ? 0 : 255, pass < 2 ? 0 : 255, pass < 2 ? a / 2 : a);
+                }
+    } else if (t->mask) {
         for (int y = 0; y < t->h; y++)
             for (int x = 0; x < t->w; x++) {
                 unsigned a = t->mask[y * t->w + x];
@@ -474,11 +553,18 @@ static void compose(u32 *dst, u32 stride, int y0, int text, int phase)
         int raise = 0;
         if (phase >= 0)
             dot_state(i, (u64)phase, &level, &raise);
-        int dx = dots_x + i * 14, dy = dots_y - raise;
-        for (int y = 0; y < 6; y++)
-            for (int x = 0; x < 6; x++)
+        int dx = dots_x + i * (g_texts[text].art ? 10 : 14), dy = dots_y - raise;
+        int size = t->art ? 2 * FONT_PX : 6;
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
                 dst[(size_t)(dy + y) * stride + dx + x] = rgba(level, level, level);
     }
+    BootBox boxes[BOOT_BOXES];
+    int n = phase >= 0 ? boot_progress_boxes(boxes, SPLASH_W, SPLASH_H) : 0; // not in a still picture
+    for (int i = 0; i < n; i++)
+        for (int y = boxes[i].y; y < boxes[i].y + boxes[i].h; y++)
+            for (int x = boxes[i].x; x < boxes[i].x + boxes[i].w; x++)
+                dst[(size_t)y * stride + x] = rgba(boxes[i].r, boxes[i].g, boxes[i].b);
 }
 
 // canvas rows [y0, SPLASH_H) -> the framebuffer, scaled (nearest)
@@ -508,12 +594,12 @@ static void splash_thread(void *arg)
         u32 *p = framebufferBegin(&g_fb, &stride);
         if (p) {
             // both buffers get the whole picture once, then only the status band changes
-            int y0 = frame < 2 ? 0 : SPLASH_H - 90;
+            int y0 = frame < 2 ? 0 : SPLASH_H - BAND_H;
 #ifdef SPLASH_TILED
             if (g_tile)
                 y0 = 0; // the tiles move everywhere
 #endif
-            compose(g_canvas, SPLASH_W, y0 < SPLASH_H - 90 ? y0 : SPLASH_H - 90, 0, (int)(armTicksToNs(armGetSystemTick() - start) / 1000000));
+            compose(g_canvas, SPLASH_W, y0 < SPLASH_H - BAND_H ? y0 : SPLASH_H - BAND_H, 0, (int)(armTicksToNs(armGetSystemTick() - start) / 1000000));
             present_rows(p, stride / sizeof(u32), y0);
             framebufferEnd(&g_fb); // waits for the screen, about 60 a second at most
         }
@@ -525,6 +611,7 @@ void splash_start(int smapi)
 {
     g_smapi = smapi;
     g_anim_start = armGetSystemTick();
+    boot_progress_start(smapi);
     splash_sound_start();
     if (!decode()) {
         fprintf(stderr, "splash: picture didn't decode\n");
@@ -665,6 +752,7 @@ extern void SDL_GL_DeleteContext(void *context);
 
 #define HANDOVER_FRAMES 30
 #define HANDOVER_MS 150
+#define FULL_FRAMES 12 // the progress bar is filled after this many
 
 typedef struct {
     void (*GenTextures)(GLsizei, GLuint *);
@@ -847,10 +935,19 @@ static void *anim_thread(void *arg)
                 unsigned level;
                 int raise;
                 dot_state(i, t, &level, &raise);
-                int x = (int)((dots_x + i * 14) * sx), y = (int)((dots_y - raise) * sy);
-                int w = (int)(6 * sx + 0.5f), h = (int)(6 * sy + 0.5f);
+                int x = (int)((dots_x + i * (g_texts[text].art ? 10 : 14)) * sx), y = (int)((dots_y - raise) * sy);
+                int size = g_texts[text].art ? 2 * FONT_PX : 6, w = (int)(size * sx + 0.5f), h = (int)(size * sy + 0.5f);
                 gl.Scissor(x, g_anim.screen_h - y - h, w, h);
                 gl.ClearColor(level / 255.0f, level / 255.0f, level / 255.0f, 1.0f);
+                gl.Clear(COLOR_BIT);
+            }
+            BootBox boxes[BOOT_BOXES];
+            int n = boot_progress_boxes(boxes, SPLASH_W, SPLASH_H);
+            for (int i = 0; i < n; i++) {
+                int x0 = (int)(boxes[i].x * sx + 0.5f), x1 = (int)((boxes[i].x + boxes[i].w) * sx + 0.5f);
+                int y0 = (int)(boxes[i].y * sy + 0.5f), y1 = (int)((boxes[i].y + boxes[i].h) * sy + 0.5f);
+                gl.Scissor(x0, g_anim.screen_h - y1, x1 - x0, y1 - y0);
+                gl.ClearColor(boxes[i].r / 255.0f, boxes[i].g / 255.0f, boxes[i].b / 255.0f, 1.0f);
                 gl.Clear(COLOR_BIT);
             }
             gl.Disable(SCISSOR);
@@ -1065,6 +1162,8 @@ int splash_swap_hook(void)
     g_anim.last_swap = now;
     g_anim.smooth = ms < HANDOVER_MS ? g_anim.smooth + 1 : 0;
     g_anim.game_frames_skipped++;
+    if (g_anim.smooth >= FULL_FRAMES)
+        boot_progress_full();
     if (g_anim.smooth < HANDOVER_FRAMES && !g_anim.quit)
         return 1;
 
@@ -1080,6 +1179,7 @@ int splash_swap_hook(void)
     g_anim.game_context = NULL;
     release();
     splash_sound_fade();
+    boot_progress_end();
     fprintf(stderr, "splash: handed the window to the game after %d animation frames (%.1f s since start; %d game frames held back)\n",
             frames, armTicksToNs(now - g_anim_start) / 1e9, skipped);
     return 1;

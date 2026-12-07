@@ -36,8 +36,10 @@ APP_TITLE   := stardew-switch2
 APP_LDFLAGS := -Wl,--wrap=SDL_OpenAudioDevice \
                -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
                -Wl,--wrap=malloc_usable_size -Wl,--wrap=heapGetFreeSize -Wl,--wrap=getrlimit \
+               -Wl,--wrap=mmap -Wl,--wrap=munmap \
                -Wl,--wrap=stat -Wl,--wrap=lstat -Wl,--wrap=open -Wl,--wrap=unlink \
-               -Wl,--wrap=rename -Wl,--wrap=mkdir -Wl,--wrap=rmdir
+               -Wl,--wrap=rename -Wl,--wrap=mkdir -Wl,--wrap=rmdir \
+               -Wl,--wrap=read -Wl,--wrap=lseek -Wl,--wrap=fstat -Wl,--wrap=close -Wl,--wrap=dup
 else
 TARGET      := dotnet-hello
 BUILD       := build
@@ -63,7 +65,8 @@ CXXFLAGS := $(CFLAGS) -std=gnu++17
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libounce/switch.specs -g $(ARCH) \
             -Wl,--gc-sections -Wl,--eh-frame-hdr -Wl,-Map,$(notdir $*.map) \
-            -Wl,--wrap=__cxa_throw -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=threadCreate $(APP_LDFLAGS)
+            -Wl,--wrap=__cxa_throw -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=threadCreate \
+            -Wl,--wrap=switch2_coreclr_tls_slot $(APP_LDFLAGS)
 
 # CoreCLR and the native parts of the BCL, linked statically (same set as the STS2 port's
 # platform/switch2/detect.py), in a group because they reference each other.
