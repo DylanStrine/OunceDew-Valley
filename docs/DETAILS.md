@@ -47,6 +47,13 @@ copy of the game**, read when you build or when the app starts:
   used instead. Pass `GAME=...` as for `package-stardew` if your install isn't in the default
   Steam place. Without an install the build uses your own 256x256 JPEG at
   `host/icons/stardew.jpg` if there is one, else libnx's default icon.
+- **Release zip** (`tools/package-release.sh`): it has the default icon. At the start,
+  `host/source-mg/first_start.c` makes an icon from the player's own `App.icns`, if it's in
+  `/switch/stardew/`, and puts it in `stardew.nro`. It also moves the game's files the app
+  needs out of `/switch/stardew/Contents/` (players copy that whole folder from their install),
+  deletes the rest of it, which is only for Macs, and says on screen if any of the game's files are
+  missing. To keep the icon you
+  built with, don't copy `Contents` or `App.icns` to the console.
 - **Loading screen:** at start-up the host reads four of the game's own files from the SD card
   (`dist/` has them after `make package-stardew`) with a small XNB/LZX reader
   (`host/source-mg/xnb.c`):

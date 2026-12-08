@@ -5,11 +5,32 @@ Run the PC (macOS) release of **Stardew Valley 1.6** with **SMAPI 4.5.2** and mo
 patched CoreCLR 9 (the Switch 2 runtime from
 [ounce-the-spire-2](https://github.com/asuasu/ounce-the-spire-2)).
 
-> **No game files are included.** You build the package from **your own copy** of Stardew Valley
-> on your own Mac. The output in `dist/switch/stardew` contains the game's files: keep it to
-> yourself and your SD card, and never upload or share it.
+> **No game files are included.** You need **your own copy** of Stardew Valley (the macOS version
+> from Steam). Once it's installed, `/switch/stardew` on the SD card contains the game's files, and
+> so does `dist/switch/stardew` if you build it yourself: never upload or share those folders.
 
-## Requirements
+## Quick install (no building)
+
+You need a Switch 2 that can run kaiHEN, an SD card with about 1 GB free, and the macOS version of
+Stardew Valley 1.6.15 (see [Getting the game](#getting-the-game)).
+
+1. Download `OunceDew-Valley-VERSION.zip` from the
+   [Releases](https://github.com/DylanStrine/OunceDew-Valley/releases) page and unzip it.
+2. Copy its `switch` folder to the root of the SD card.
+3. Copy the whole `Contents` folder of your game (`Steam/steamapps/common/Stardew Valley/Contents`)
+   into `/switch/stardew/` on the SD card. Copy it, don't move it.
+4. Start kaiHEN, open hbmenu **by holding R while launching a game**, and run **stardew**.
+
+The first start takes longer. It moves the game's files into the right place, deletes the Mac-only
+files from the SD card, and gives the app the game's chicken icon (it shows the next time you open
+hbmenu). If any of the game's files are missing, a message says which. SMAPI is included; mods go in
+`/switch/stardew/Mods/`.
+
+To update, back up `/switch/stardew/home/` (your saves), then do steps 1 and 2 again and overwrite.
+
+The rest of this page also covers building everything yourself.
+
+## Requirements for building
 
 - A Mac, ideally Apple Silicon.
 - **Docker Desktop**, running.
@@ -30,8 +51,8 @@ This repository contains source code and scripts only:
   icon and loading-screen makers, a crash symbolizer, and helpers for inspecting your own game's
   DLLs), and the documentation (`docs/`).
 
-It has no game files, no game art, no decompiled game code and no playable game package. The
-optional prebuilt runtime in its Releases holds only the compiled Switch 2 runtime. You must
+It has no game files, no game art and no decompiled game code, and neither do its Releases: the zip
+has the app, the Switch 2 runtime and SMAPI, and the prebuilt runtime is only for building. You must
 supply your own legally owned Steam copy of Stardew Valley.
 
 Installing the game with Steam on your Mac is enough. You can also download the exact macOS
@@ -43,7 +64,8 @@ account that owns the game. Use this command:
 depotdownloader -app 413150 -depot 413152 -manifest 2618652301291810021 -username <user> -dir ~/StardewValley-1.6.15
 ```
 
-build.py doesn't look in that folder by itself, so pass it:
+For the quick install, use the `Contents` folder in there. build.py doesn't look in that folder by
+itself, so pass it:
 `python3 build.py --game ~/StardewValley-1.6.15/Contents/MacOS`.
 
 ## Building
@@ -73,7 +95,7 @@ Under the hood it runs `make setup`, downloads the runtime (or runs `make corecl
 `make host-stardew`, `make managed-stardew`, `make package-stardew` and `make smapi`, which you
 can also run yourself.
 
-## Installing on the SD card
+## Installing your own build on the SD card
 
 Copy the whole `dist/switch/stardew` folder to `sdmc:/switch/stardew` (or use `--sd`). Then start kaiHEN, open
 hbmenu **by holding R while launching a game**, and run **stardew**. The first launch takes
@@ -176,14 +198,15 @@ These always have errors and the main start-up steps. For slow frames and timing
   (fetched by `make setup`, not included here), under its own terms; at the time of writing it
   has no LICENSE file.
 - The Switch 2 CoreCLR fork and .NET are MIT; libounce is ISC; devkitPro, SDL2, OpenAL Soft
-  (LGPL-2.1), libpng, zlib, Mesa and OunceVK keep their own licences. They're used from the
-  devkit, not included here.
+  (LGPL-2.1), libpng, libjpeg-turbo, zlib, Mesa and OunceVK keep their own licences. They're used from the
+  devkit, not included in this repository. The release zip has their licences in
+  `switch/stardew/licenses/`.
 - The prebuilt runtime that build.py downloads is the .NET runtime (MIT, with its third-party
   notices) compiled for the Switch 2, with ounce-the-spire-2's runtime compatibility code
   (`runtime/switch2`) compiled in; the .NET licence files are inside it. Details are in
   `docs/DETAILS.md`.
 - [SMAPI](https://github.com/Pathoschild/SMAPI) is LGPL-3.0; it's built from source with our patch
-  (`patches/smapi/`, LGPL-3.0) and not redistributed.
+  (`patches/smapi/`, LGPL-3.0). The release zip includes that build.
 - No Nintendo SDK, keys or firmware are used or included.
 - Stardew Valley is by ConcernedApe. You need your own copy; none of its files are part of this
   project.

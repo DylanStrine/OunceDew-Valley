@@ -102,6 +102,8 @@ extern "C" void *mg_resolve(const char *library_name, const char *entrypoint_nam
 extern "C" void SDL_SetMainReady(void);
 #ifdef HOST_APP_STARDEW
 extern "C" void switch2host_read_ahead_start(void);
+extern "C" int first_start_files(char *text, size_t length);
+extern "C" void first_start_icon(void);
 #endif
 extern "C" void mg_set_app_dir(const char *directory);
 #endif
@@ -399,6 +401,21 @@ int main(int argc, char *argv[])
         }
     }
 #ifdef HOST_APP_STARDEW
+    // The game's files and the icon, after installing or updating (source-mg/first_start.c).
+    {
+        static char missing[1024];
+        if (first_start_files(missing, sizeof missing)) {
+            static char details[1600];
+            snprintf(details, sizeof details, "These files of your copy of Stardew Valley aren't in /switch/stardew on the SD card "
+                     "yet:\n\n%s\nCopy the game's whole Contents folder there (see INSTALL.txt), then start this again.", missing);
+            fflush(nullptr);
+            ErrorApplicationConfig config;
+            if (R_SUCCEEDED(errorApplicationCreate(&config, "Some of the game's files are missing. See Details.", details)))
+                errorApplicationShow(&config);
+            return 0;
+        }
+        first_start_icon();
+    }
     // Faster CPU while everything loads (SwitchTweaks ends it at the title screen).
     switch2host_cpu_boost(1);
     // Reads the files the last start used before the game asks for them (source-mg/stat_cache.c).

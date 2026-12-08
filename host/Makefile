@@ -30,7 +30,7 @@ TARGET      := stardew
 BUILD       := build-stardew
 SOURCES     := source source-mg
 DEFINES     := -DHOST_APP_MONOGAME -DHOST_APP_STARDEW
-APP_LIBS    := $(MG_LIBS)
+APP_LIBS    := $(MG_LIBS) -ljpeg
 APP_TITLE   := stardew-switch2
 # splash_sound.c, big_alloc.c's malloc for big blocks and getrlimit, and stat_cache.c
 APP_LDFLAGS := -Wl,--wrap=SDL_OpenAudioDevice \

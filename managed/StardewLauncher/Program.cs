@@ -271,6 +271,10 @@ public static class Program
             if (smapi)
             {
                 Log("SMAPI mode (put an empty vanilla.txt in " + Dir + " to start the game without it)");
+                // SMAPI wants a copy of this game file under its own name, and otherwise makes it and exits
+                string deps = Path.Combine(Dir, "Stardew Valley.deps.json"), smapiDeps = Path.Combine(Dir, "StardewModdingAPI.deps.json");
+                if (File.Exists(deps) && (!File.Exists(smapiDeps) || !File.ReadAllBytes(deps).AsSpan().SequenceEqual(File.ReadAllBytes(smapiDeps))))
+                    File.Copy(deps, smapiDeps, overwrite: true);
                 string helper = Path.Combine(Dir, "smapi-internal", "SmapiSwitch.dll");
                 var detours = System.Runtime.Loader.AssemblyLoadContext.Default.LoadFromAssemblyPath(helper)
                     .GetType("SmapiSwitch.Detours", throwOnError: true)!;
