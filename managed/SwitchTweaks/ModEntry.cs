@@ -50,7 +50,7 @@ public sealed class ModEntry : Mod
             "StardewValley.GameLocation:resetForPlayerEntry",
             "StardewValley.GameLocation:cleanupBeforePlayerExit",
             "StardewValley.NPC:parseMasterSchedule",
-            "StardewValley.PathFindController:findPathForNPCSchedules",
+            "StardewValley.Pathfinding.PathFindController:findPathForNPCSchedules",
             "StardewValley.NPC:performTenMinuteUpdate",
             "StardewValley.Farm:performTenMinuteUpdate",
             "StardewValley.Menus.GameMenu:.ctor",
@@ -73,6 +73,11 @@ public sealed class ModEntry : Mod
             "StardewValley.Audio.AudioCueModificationManager:ApplyCueModification",
             "FarmTypeManager.ModEntry+Utility:LoadModConfig",
             "FarmTypeManager.ModEntry+Generation:SpawnTimedSpawns",
+            "FarmTypeManager.ModEntry+Utility:GenerateTileList",
+            "FarmTypeManager.ModEntry+Utility:SpawnMonster",
+            "FarmTypeManager.ModEntry+Utility:SpawnForage",
+            "FarmTypeManager.ModEntry+Utility:SpawnLargeObject",
+            "FarmTypeManager.ModEntry+Utility:SpawnOre",
             "FarmTypeManager.ModEntry+Utility:LoadFarmData",
             "FarmTypeManager.ModEntry+Utility:ReplaceProtectedSpawns",
             "FarmTypeManager.ModEntry+Generation:ForageGeneration",
@@ -90,7 +95,7 @@ public sealed class ModEntry : Mod
     // CPU boost (faster CPU, slower GPU): the host turns it on at launch. It stays on until a save
     // has been running for 10 s (the first day's start and some mods' first tick are part of the
     // wait), then it's on from going to bed until the next day starts and after leaving the save, or
-    // with cpu_boost.txt all the time.
+    // with cpu_boost.txt all the time, except at 4K and 1440p: there the graphics chip is what's slow.
     private bool Boosted = true;
     private volatile bool BootDone;
 
@@ -112,6 +117,9 @@ public sealed class ModEntry : Mod
     [DllImport("Switch2Host", EntryPoint = "read_ahead_end")]
     private static extern unsafe void ReadAheadEnd(long* results);
 
+    [DllImport("Switch2Host", EntryPoint = "ask_about_mods")]
+    private static extern long AskAboutMods();
+
     private long InSaveSince;
     private bool ReadAheadEnded;
 
@@ -129,6 +137,8 @@ public sealed class ModEntry : Mod
                         ReadAheadEnd(p);
                 }
                 this.Monitor.Log($"Reading ahead: the game got {r[0]} files ({r[1] >> 20} MiB) from memory, got to {r[3]} before they were ready, and {r[2]} weren't needed. List for the next start: {(r[4] >= 0 ? $"{r[4]} lines" : "not written")}.", LogLevel.Trace);
+                var timer = Stopwatch.StartNew();
+                this.Monitor.Log($"Asked about {AskAboutMods()} more files in the Mods folder in {timer.Elapsed.TotalSeconds:0.0} s, to know them before a mod asks.", LogLevel.Trace);
             }
             catch (Exception ex)
             {
@@ -227,6 +237,10 @@ public sealed class ModEntry : Mod
         bool logHitches = this.Config.LogHitches && DebugLogs;
         helper.Events.Content.AssetRequested += this.OnAssetRequested;
         Memory.Install(helper, this.Monitor);
+        try { XnbFiles.Install(new HarmonyLib.Harmony("SwitchTweaks.XnbFiles"), this.Monitor); }
+        catch (Exception ex) { this.Monitor.Log($"MonoGame unpacks .xnb files itself: {ex.Message}", LogLevel.Trace); }
+        try { MapProperties.Install(new HarmonyLib.Harmony("SwitchTweaks.MapProperties"), this.Monitor); }
+        catch (Exception ex) { this.Monitor.Log($"xTile reads map properties itself: {ex.Message}", LogLevel.Trace); }
         if (Profiler.Enabled)
             Profiler.Begin(this.Monitor);
         if (File.Exists("/switch/stardew/tiered.txt"))
@@ -295,6 +309,12 @@ public sealed class ModEntry : Mod
                 }
                 try { NpcMapUpdates.Install(harmony, this.Monitor); }
                 catch (Exception ex) { this.Monitor.Log($"Couldn't set up the NPC Map Locations change: {ex}", LogLevel.Trace); }
+                try { NpcPaths.Install(harmony, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up the faster NPC paths: {ex}", LogLevel.Trace); }
+                try { SpawnTiles.Install(harmony, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up the Farm Type Manager change: {ex}", LogLevel.Trace); }
+                try { MachineTiles.Install(harmony, this.Monitor); }
+                catch (Exception ex) { this.Monitor.Log($"Couldn't set up the Automate change: {ex}", LogLevel.Trace); }
                 try { DisplayModes.Install(harmony, this.Monitor); }
                 catch (Exception ex) { this.Monitor.Log($"Couldn't set up 4K mode: {ex}", LogLevel.Warn); }
                 if (logHitches)
@@ -709,10 +729,10 @@ public sealed class ModEntry : Mod
             this.EndReadAhead();
         }
         bool want = !this.BootDone || inSaveMs < 10000 || StardewValley.Game1.newDay;
-        if (BoostInSave && StardewModdingAPI.Context.IsWorldReady)
-            want = true;
-        else if (BoostTest && !want && StardewModdingAPI.Context.IsWorldReady)
+        if (BoostTest && !want && StardewModdingAPI.Context.IsWorldReady)
             want = Environment.TickCount64 / 30000 % 2 == 0;
+        else if (BoostInSave && StardewModdingAPI.Context.IsWorldReady && !DisplayModes.BigScreen)
+            want = true;
         if (want == this.Boosted)
             return;
         this.Boosted = want;

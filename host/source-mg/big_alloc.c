@@ -8,9 +8,12 @@
 // are a little over 16 MiB, so each chunk holds one and can't hold a second: with a big mod pack the
 // driver was refused memory (textures came out wrong) while 1.5 GiB was free.
 //
-// Here big blocks come out of a few large extents, packed side by side in 64 KiB pages. The extents
-// come from malloc as they are needed, and an empty one goes back. If there's no room for an extent,
-// malloc gets the request as before. The linker sends malloc, free, realloc, malloc_usable_size and
+// Here big blocks come out of a large extent, packed side by side in 64 KiB pages: the GC's segments
+// from its start, the rest from its end, so that what the GC frees stays in one piece. The extent is set
+// aside when the first block is asked for. It used to be many small ones, as they were needed: after
+// a few hours, 700 MiB of them was in pieces too small for a segment, and the GC did full collections
+// (about 1 s each) all the time. If it's full, smaller ones are added, and an empty one of those goes
+// back. If there's no room for an extent, malloc gets the request as before. The linker sends malloc, free, realloc, malloc_usable_size and
 // heapGetFreeSize here (--wrap, host/Makefile).
 
 #if defined(HOST_APP_STARDEW) || defined(BIG_ALLOC_TEST)
@@ -36,6 +39,8 @@ static Mutex g_lock;
 #define CHUNK (32ul << 20)          // mimalloc's
 #define BIG_MIN (4ul << 20)
 #define SEGMENT_MIN (64ul << 20)    // from here on it's the GC (for the log)
+#define EXTENT_FIRST (6912ul << 20) // what a big mod pack came to; the rest of the app uses about 1.2 GiB of 9
+#define EXTENT_LEAST (1ul << 30)
 #define EXTENT (1ul << 30)
 #define EXTENT_SMALL (256ul << 20)
 #define ROOMY (3ul << 30)           // with less than this free, extents are only as big as needed
@@ -48,7 +53,7 @@ void *__real_realloc(void *p, size_t size);
 size_t __real_malloc_usable_size(void *p);
 uint64_t __real_heapGetFreeSize(void);
 
-typedef struct { uintptr_t start, end; void *allocation; size_t used; } Extent;
+typedef struct { uintptr_t start, end; void *allocation; size_t used; int keep; } Extent;
 typedef struct { uintptr_t start, end; } Block; // sorted by address, over all extents
 
 static Extent g_extents[MAX_EXTENTS];
@@ -57,7 +62,8 @@ static int g_extent_count, g_block_count;
 static uintptr_t g_low = UINTPTR_MAX, g_high; // everything here is in between (only ever grows)
 static size_t g_segments, g_segment_bytes, g_other, g_other_bytes, g_extent_bytes, g_refused;
 
-// Best fit in the extents: the smallest gap that holds it, so segments freed by the GC stay whole.
+// A place in the extents. For the GC's segments, the start of the smallest gap that holds it, so bigger gaps stay
+// whole. For the rest, the end of the last gap that holds it, away from the GC's.
 static uintptr_t place(size_t size)
 {
     uintptr_t best = 0;
@@ -74,8 +80,8 @@ static uintptr_t place(size_t size)
             int last = b == g_block_count || g_blocks[b].start >= x->end;
             uintptr_t next = last ? x->end : g_blocks[b].start;
             size_t gap = next - at;
-            if (gap >= size && gap < best_gap) {
-                best = at;
+            if (gap >= size && (size >= SEGMENT_MIN ? gap < best_gap : next - size > best)) {
+                best = size >= SEGMENT_MIN ? at : next - size;
                 best_gap = gap;
                 best_extent = e;
             }
@@ -103,8 +109,11 @@ static int add_extent(size_t size)
         return 0;
     // Whole chunks, less the page mimalloc puts in front and one to align with.
     size_t need = (size + 2 * PAGE + CHUNK - 1) & ~(CHUNK - 1);
-    size_t want = __real_heapGetFreeSize() >= ROOMY ? EXTENT : EXTENT_SMALL;
-    for (;; want /= 2) {
+    static int first = 1;
+    int keep = first;
+    size_t want = first ? EXTENT_FIRST : __real_heapGetFreeSize() >= ROOMY ? EXTENT : EXTENT_SMALL;
+    first = 0;
+    for (;; want = want > EXTENT_LEAST ? want - EXTENT_SMALL : want / 2) {
         if (want < need)
             want = need;
         size_t bytes = want - PAGE;
@@ -115,6 +124,7 @@ static int add_extent(size_t size)
             x->start = ((uintptr_t)allocation + PAGE - 1) & ~(PAGE - 1);
             x->end = ((uintptr_t)allocation + bytes) & ~(PAGE - 1);
             x->used = 0;
+            x->keep = keep;
             g_extent_bytes += x->end - x->start;
             if (x->start < g_low) __atomic_store_n(&g_low, x->start, __ATOMIC_RELEASE);
             if (x->end > g_high) __atomic_store_n(&g_high, x->end, __ATOMIC_RELEASE);
@@ -131,11 +141,33 @@ static void report(const char *what, size_t size, size_t segments, size_t segmen
             what, size >> 20, segments, segment_bytes >> 20, other, other_bytes >> 20, extent_bytes >> 20, (size_t)(__real_heapGetFreeSize() >> 20));
 }
 
+// A small block, when malloc has no room left: a page or more of the extents.
+static __attribute__((noinline)) void *small_from_extents(size_t size)
+{
+    size_t pages = (size + PAGE - 1) & ~(PAGE - 1);
+    uintptr_t at = 0;
+    LOCK();
+    if (g_block_count < MAX_BLOCKS && (at = place(pages))) {
+        g_other++;
+        g_other_bytes += pages;
+    }
+    UNLOCK();
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "memory: malloc is full (%zu bytes wanted); small blocks now come out of the big ones' room\n", size);
+    return (void *)at;
+}
+
+static __thread size_t g_exact; // set by __wrap_mmap below
+
 void *__wrap_malloc(size_t size)
 {
-    if (size < BIG_MIN || size > SIZE_MAX / 2)
-        return __real_malloc(size);
-    size_t pages = (size + PAGE - 1) & ~(PAGE - 1);
+    if (size < BIG_MIN || size > SIZE_MAX / 2) {
+        void *p = __real_malloc(size);
+        return p || !size || size > SIZE_MAX / 2 ? p : small_from_extents(size);
+    }
+    // mmap asks for up to a page more, to align it. A block from here is aligned.
+    size_t pages = g_exact && size == g_exact + 4095 ? g_exact : (size + PAGE - 1) & ~(PAGE - 1);
     LOCK();
     uintptr_t at = 0;
     if (g_block_count < MAX_BLOCKS) {
@@ -219,7 +251,7 @@ void __wrap_free(void *p)
         if ((uintptr_t)p < x->start || (uintptr_t)p >= x->end)
             continue;
         x->used -= size;
-        if (!x->used) {
+        if (!x->used && !x->keep) {
             empty = x->allocation;
             g_extent_bytes -= x->end - x->start;
             *x = g_extents[--g_extent_count];
@@ -282,9 +314,13 @@ void switch2host_memory_state(int64_t out[5])
 // gave, and ignores anything else, so each segment the GC was done with was lost. A save makes blocks
 // of up to 128 MiB, which left several behind each night, until there was no room for the next save.
 // This counts what's left of each big mapping, and returns it whole once all its parts are.
+//
+// For a segment, the extra page isn't even taken: blocks from here are aligned already. Otherwise two
+// segments of 64 MiB wouldn't fit where one of 128 MiB was.
 #include <sys/types.h>
 #define MAX_MAPPINGS 256
-typedef struct { uintptr_t start; size_t length, left; } Mapping;
+#define OS_PAGE 4096ul
+typedef struct { uintptr_t start; size_t length, left; uintptr_t extra; } Mapping; // extra: the page not taken, until the GC returns it
 
 static Mapping g_mappings[MAX_MAPPINGS]; // behind g_lock
 static int g_mapping_count;
@@ -294,12 +330,29 @@ int __real_munmap(void *address, size_t length);
 
 void *__wrap_mmap(void *address, size_t length, int protection, int flags, int fd, off_t offset)
 {
-    void *p = __real_mmap(address, length, protection, flags, fd, offset);
+    void *p = (void *)-1;
+    size_t taken = length;
+    if (!address && fd < 0 && length > SEGMENT_MIN && length % (4ul << 20) == OS_PAGE) {
+        taken = g_exact = length - OS_PAGE;
+        p = __real_mmap(address, taken, protection, flags, fd, offset);
+        g_exact = 0;
+        LOCK();
+        int tracked = p != (void *)-1 && !((uintptr_t)p & (PAGE - 1)) && g_mapping_count < MAX_MAPPINGS;
+        if (tracked)
+            g_mappings[g_mapping_count++] = (Mapping){(uintptr_t)p, taken, taken, (uintptr_t)p + taken};
+        UNLOCK();
+        if (tracked)
+            return p;
+        if (p == (void *)-1)
+            return p;
+        __real_munmap(p, taken); // malloc's, maybe not aligned: with the extra page then
+    }
+    p = __real_mmap(address, length, protection, flags, fd, offset);
     if (address || length < BIG_MIN || p == (void *)-1)
         return p;
     LOCK();
     if (g_mapping_count < MAX_MAPPINGS)
-        g_mappings[g_mapping_count++] = (Mapping){(uintptr_t)p, length, length};
+        g_mappings[g_mapping_count++] = (Mapping){(uintptr_t)p, length, length, 0};
     UNLOCK();
     return p;
 }
@@ -308,6 +361,14 @@ int __wrap_munmap(void *address, size_t length)
 {
     uintptr_t at = (uintptr_t)address;
     LOCK();
+    // first, because another segment may start right where this one's extra page would have been
+    for (int i = 0; length == OS_PAGE && i < g_mapping_count; i++) {
+        if (g_mappings[i].extra == at) {
+            g_mappings[i].extra = 0;
+            UNLOCK();
+            return 0;
+        }
+    }
     for (int i = 0; i < g_mapping_count; i++) {
         Mapping *m = &g_mappings[i];
         if (at < m->start || at - m->start >= m->length)

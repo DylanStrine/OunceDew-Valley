@@ -36,6 +36,7 @@ internal static class Memory
     private static readonly long[] State = new long[5];
     private static long LastRefused;
     private static long LastTime;       // Environment.TickCount64 of the last compaction; 0: none yet
+    private static bool Helped = true;  // whether the last one gave a segment back
     private static long LastSpare;      // what the GC still held beyond what's in use, after it
 
     public static void Install(IModHelper helper, IMonitor monitor)
@@ -68,8 +69,9 @@ internal static class Memory
         if (!e.IsMultipleOf(30))
             return;
         Read();
-        // not more than once a minute, in case it doesn't help
-        if (State[4] != LastRefused && (LastTime == 0 || Environment.TickCount64 - LastTime > 60000))
+        // not more than once a minute, and if it didn't help, not for a while: the GC then does
+        // a full collection of its own whenever it's refused, and another each minute only adds to the freezes
+        if (State[4] != LastRefused && (LastTime == 0 || Environment.TickCount64 - LastTime > (Helped ? 60000 : 1200000)))
             Compact("the GC was refused memory");
     }
 
@@ -92,6 +94,7 @@ internal static class Memory
         Read();
         long liveNow = GC.GetTotalMemory(false);
         LastRefused = State[4];
+        Helped = held - State[0] >= 64 * MiB;
         LastTime = Environment.TickCount64;
         LastSpare = State[0] - liveNow;
         Monitor?.Log($"Memory compacted in {ms} ms ({why}): the GC holds {held / MiB} -> {State[0] / MiB} MiB, in use {live / MiB} -> {liveNow / MiB} MiB, free {room / MiB} -> {(State[2] + State[3]) / MiB} MiB, other big blocks {State[1] / MiB} MiB, refused {refused}x before.", LogLevel.Trace);

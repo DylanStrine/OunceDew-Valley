@@ -234,6 +234,20 @@ static int run_dotnet()
         }
     }
 #ifdef HOST_APP_STARDEW
+    // gc_cores.txt: collect garbage on four cores at once (.NET's "server" GC), while the game waits. Each of
+    // its four heaps has its own segments, which are real memory here, so those are small: 1 GiB in all at the
+    // start. The young generation's budget is for each heap, 128 MiB together.
+    {
+        struct stat st;
+        if (stat(APP_DIR "/gc_cores.txt", &st) == 0) {
+            setenv("DOTNET_gcServer", "1", 1);
+            setenv("DOTNET_GCHeapCount", "4", 1);
+            setenv("DOTNET_GCNoAffinitize", "1", 1);
+            setenv("DOTNET_GCSegmentSize", "8000000", 1); // hex: 128 MiB, and half of that for large objects
+            setenv("DOTNET_GCgen0size", "2000000", 1);    // 32 MiB
+            printf("GC: on four cores (gc_cores.txt; this is a test, delete the file if anything goes wrong)\n");
+        }
+    }
     setenv("DOTNET_InitialExecMemoryPercent", "0", 1); // saves 1 GiB; see __wrap_getrlimit in big_alloc.c
 #endif
     setenv("DOTNET_HOST_PATH", MAIN_ASSEMBLY, 1);

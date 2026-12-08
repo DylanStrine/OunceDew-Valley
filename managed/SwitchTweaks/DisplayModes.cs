@@ -14,6 +14,8 @@
 //    two made at their size on the screen (host/source-mg/hires.c), so everything is really drawn at 4K.
 //  - That needs the game's borderless mode: in its fullscreen mode it stays at 1920x1080. While 4K is chosen,
 //    it's put back in borderless mode if it's in another one, also at launch.
+//  - 2560 x 1440 is 4K mode with those two pictures at two thirds of that size (less than half the pixels),
+//    stretched when they're put on the screen. 4k.txt has "1440" in it then.
 //  - When the console is docked or undocked, the host resizes the screen and reports it as a
 //    window-size change. In borderless fullscreen the game keeps its previous back-buffer size
 //    (Game1.Window_ClientSizeChanged reads PreferredBackBuffer*), so the new size is applied
@@ -34,10 +36,22 @@ internal static class DisplayModes
 {
     private const string SwitchFile = "/switch/stardew/4k.txt";
     private const int ResolutionOption = 6; // in Options.setDropDownToProperValue and changeDropDownOption
-    private const string Normal = "1920 x 1080", Docked4K = "3840 x 2160 (docked)";
+    private const string Normal = "1920 x 1080", Docked1440 = "2560 x 1440 (docked)", Docked4K = "3840 x 2160 (docked)";
 
     /// <summary>Whether 4K is chosen (it's only used docked).</summary>
     private static bool Want4K = File.Exists(SwitchFile);
+
+    /// <summary>Whether the game's pictures are only drawn at 1440 lines in 4K mode.</summary>
+    private static bool Want1440 = Want4K && Read1440();
+
+    private static bool Read1440()
+    {
+        try { return File.ReadAllText(SwitchFile).Trim() == "1440"; }
+        catch { return false; }
+    }
+
+    /// <summary>Whether the game is drawing for a screen bigger than 1080p, which needs the graphics chip at full speed.</summary>
+    public static bool BigScreen => Patched && Factor() > 1f;
 
     [DllImport("Switch2Host", EntryPoint = "set_4k")]
     private static extern void Set4K(int on);
@@ -90,33 +104,37 @@ internal static class DisplayModes
             return;
         dropDown.dropDownOptions.Clear();
         dropDown.dropDownDisplayOptions.Clear();
-        foreach (string option in new[] { Normal, Docked4K })
+        foreach (string option in new[] { Normal, Docked1440, Docked4K })
         {
             dropDown.dropDownOptions.Add(option);
             dropDown.dropDownDisplayOptions.Add(option);
         }
-        dropDown.selectedOption = Want4K ? 1 : 0;
+        dropDown.selectedOption = !Want4K ? 0 : Want1440 ? 1 : 2;
         dropDown.greyedOut = false;
     }
 
     /// <summary>Applies the Resolution option instead of the game.</summary>
     private static bool BeforeChangeDropDown(int which, string value)
     {
-        if (which != ResolutionOption || value is not (Normal or Docked4K))
+        if (which != ResolutionOption || value is not (Normal or Docked1440 or Docked4K))
             return true;
-        bool want = value == Docked4K;
+        bool want = value != Normal, want1440 = value == Docked1440;
         try
         {
             // the game's picture only follows the screen's size in borderless mode
             if (!Game1.options.isCurrentlyWindowedBorderless())
                 Game1.options.setWindowedOption(0);
-            if (want == Want4K)
+            if (want == Want4K && want1440 == Want1440)
                 return false;
-            Set4K(want ? 1 : 0);
+            if (want != Want4K)
+                Set4K(want ? 1 : 0);
+            else
+                NeedResize = true; // the same screen, but the pictures have to be made again
             Want4K = want;
+            Want1440 = want1440;
             ModeTries = 0;
             if (want)
-                File.WriteAllText(SwitchFile, "");
+                File.WriteAllText(SwitchFile, want1440 ? "1440" : "");
             else
                 File.Delete(SwitchFile);
             Monitor?.Log($"Resolution set to {value}.", LogLevel.Trace);
@@ -162,6 +180,8 @@ internal static class DisplayModes
     private static RenderTarget2D Make(float scale, GraphicsDevice device, int width, int height, bool mipMap, SurfaceFormat format, DepthFormat depth, int samples, RenderTargetUsage usage)
     {
         bool bigger = Factor() > 1f && scale > 1f;
+        if (bigger && Want1440)
+            scale = Math.Max(1f, scale * 1440 / Game1.graphics.GraphicsDevice.PresentationParameters.BackBufferHeight);
         if (bigger)
             NextTextureSize((int)Math.Round(width * (double)scale), (int)Math.Round(height * (double)scale));
         try

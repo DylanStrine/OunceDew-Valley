@@ -570,6 +570,92 @@ static void scale_to_screen(void)
     if (scissor) gl.Enable(MG_GL_SCISSOR_TEST);
 }
 
+// How fast this core runs now, in MHz: each add waits for the one before, so it's one a cycle. The best of
+// three, about 0.2 ms each, in case another thread gets in between.
+static int cpu_mhz(void)
+{
+    u64 best = ~0ull;
+    for (int i = 0; i < 3; i++) {
+        u64 n = 25000, x = 0, start = armGetSystemTick();
+        __asm__ volatile("1: add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
+                         "add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
+                         "subs %0, %0, #1\n b.ne 1b\n" : "+r"(n), "+r"(x) : : "cc");
+        u64 ticks = armGetSystemTick() - start;
+        if (ticks < best)
+            best = ticks;
+    }
+    u64 ns = armTicksToNs(best);
+    return ns ? (int)(25000ull * 8 * 1000 / ns) : 0;
+}
+
+// With debug_logs.txt: how long the graphics chip works on a picture, every 10 s. From its first to its
+// last command, so waiting in between counts too. If that's near the time between two pictures, it's the
+// graphics chip that limits the frame rate; if not, it's the CPU.
+static void time_pictures(int begin)
+{
+    enum { PICTURES = 8 };
+    static void (*gen)(GLsizei, GLuint *);
+    static void (*counter)(GLuint, GLenum);
+    static void (*get_int)(GLuint, GLenum, GLint *);
+    static void (*get_u64)(GLuint, GLenum, uint64_t *);
+    static GLuint queries[PICTURES][2];
+    static int on = -1, started, next, oldest; // next and oldest only count up
+    static uint64_t total, longest, last_log;
+    static int count;
+    if (on < 0) {
+        on = file_exists("sdmc:/switch/stardew/debug_logs.txt");
+        if (on) {
+            *(void **)&gen = SDL_GL_GetProcAddress("glGenQueries");
+            *(void **)&counter = SDL_GL_GetProcAddress("glQueryCounter");
+            *(void **)&get_int = SDL_GL_GetProcAddress("glGetQueryObjectiv");
+            *(void **)&get_u64 = SDL_GL_GetProcAddress("glGetQueryObjectui64v");
+            on = gen && counter && get_int && get_u64;
+            if (on)
+                gen(PICTURES * 2, &queries[0][0]);
+        }
+    }
+    if (!on)
+        return;
+    if (begin) {
+        started = next - oldest < PICTURES;
+        if (started)
+            counter(queries[next % PICTURES][0], 0x8E28); // GL_TIMESTAMP
+        return;
+    }
+    if (started) {
+        counter(queries[next % PICTURES][1], 0x8E28);
+        next++;
+        started = 0;
+    }
+    while (oldest < next) {
+        GLint ready = 0;
+        get_int(queries[oldest % PICTURES][1], 0x8867, &ready); // GL_QUERY_RESULT_AVAILABLE
+        if (!ready)
+            break;
+        uint64_t from = 0, to = 0;
+        get_u64(queries[oldest % PICTURES][0], 0x8866, &from); // GL_QUERY_RESULT
+        get_u64(queries[oldest % PICTURES][1], 0x8866, &to);
+        oldest++;
+        if (to <= from)
+            continue;
+        total += to - from;
+        if (to - from > longest)
+            longest = to - from;
+        count++;
+    }
+    uint64_t now = armTicksToNs(armGetSystemTick());
+    if (!last_log)
+        last_log = now;
+    if (now - last_log >= 10000000000ull && count) {
+        fprintf(stderr, "mg: graphics: %.1f ms a picture, %.1f at most (%d pictures in %.1f s, screen %dx%d, %s, CPU at %d MHz)\n", total / 1e6 / count,
+                longest / 1e6, count, (now - last_log) / 1e9, g_screen_w, g_screen_h,
+                appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld", cpu_mhz());
+        last_log = now;
+        total = longest = 0;
+        count = 0;
+    }
+}
+
 static void mg_SDL_GL_SwapWindow(void *window)
 {
     static int logged;
@@ -583,7 +669,9 @@ static void mg_SDL_GL_SwapWindow(void *window)
     }
     follow_operation_mode(window);
     scale_to_screen();
+    time_pictures(0);
     SDL_GL_SwapWindow(window);
+    time_pictures(1);
     static int policy_applied;
     if (!policy_applied) { // the window's layer is open by now
         apply_refresh_policy();

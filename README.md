@@ -126,10 +126,11 @@ Create a file with one of these names in `sdmc:/switch/stardew/`:
 |---|---|
 | `vanilla.txt` | Start the game without SMAPI or mods. |
 | `buttons.txt` (containing `position`) | Positional (Xbox-style) buttons: Switch B is the game's A. |
-| `4k.txt` | **Experimental.** Docked, render at your TV's resolution (4K if the console's TV output is set to 4K) instead of 1080p. Everything keeps its usual size, just sharper. Docking and undocking while playing switches between 4K and 1080p. Needs SMAPI (it's done with the included Switch Tweaks mod). You can also set it in the game's options menu (Resolution), which makes or deletes this file. |
+| `4k.txt` | **Experimental.** Docked, render at your TV's resolution (4K if the console's TV output is set to 4K) instead of 1080p. Everything keeps its usual size, just sharper. Docking and undocking while playing switches between 4K and 1080p. Needs SMAPI (it's done with the included Switch Tweaks mod). You can also set it in the game's options menu (Resolution), which makes or deletes this file. If 4K isn't smooth, pick 2560 x 1440 there (or put `1440` in the file): less than half the pixels. |
 | `hz120.txt` | **Experimental.** Run the handheld screen at 120 Hz. The game still runs at 60 frames a second, but each frame shows up a little sooner. Uses more battery. |
 | `novrr.txt` | Turn off variable refresh rate (VRR). It's on by default where the system supports it (the handheld screen), so a late frame shows as soon as it's ready instead of waiting for the next refresh. |
-| `cpu_boost.txt` | Keep the faster CPU mode on while you play, not only while loading. Smoother with a big mod pack, but the graphics chip runs slower, and it uses more battery and gets warmer. |
+| `cpu_boost.txt` | Keep the faster CPU mode on while you play, not only while loading. Smoother with a big mod pack, but the graphics chip runs slower, and it uses more battery and gets warmer. Not used at 4K or 1440p, which need the graphics chip. |
+| `gc_cores.txt` | **Experimental.** Clean up memory on four CPU cores at once instead of one, for shorter pauses. Uses more memory. Delete it if the game doesn't start or crashes. |
 | `debug_logs.txt` | Detailed logs: slow frames and what caused them, timings, memory and compiling statistics. Off by default; turn it on before reporting a speed problem. |
 
 ## Logs

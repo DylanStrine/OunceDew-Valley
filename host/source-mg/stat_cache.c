@@ -20,9 +20,13 @@
 // a number from FIRST_FD up). Each is handed out once, a changed file never, and at most READ_AHEAD
 // bytes wait at a time. If the list is out of date the game simply reads the file itself.
 // no_read_ahead.txt turns this part off.
+//
+// When that's over, it asks about all other files in the Mods folder. Content Patcher asks about a file the
+// first time a patch uses it, often on the way into an area, so those questions are answered by then.
 
 #if defined(HOST_APP_STARDEW) || defined(STAT_CACHE_TEST)
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -757,6 +761,44 @@ void switch2host_read_ahead_start(void)
     UNLOCK();
 }
 
+// Ask about each file in the folder that isn't known yet. Returns how many there were.
+static int64_t ask_about_all(char *path, size_t length, int depth)
+{
+    DIR *dir = opendir(REAL_PATH(path));
+    if (!dir)
+        return 0;
+    int64_t asked = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        size_t n = strlen(entry->d_name);
+        if (entry->d_name[0] == '.' || length + n + 2 > MAX_KEY)
+            continue;
+        path[length] = '/';
+        memcpy(path + length + 1, entry->d_name, n + 1);
+        if (entry->d_type == DT_DIR) {
+            if (depth < 16)
+                asked += ask_about_all(path, length + 1 + n, depth + 1);
+            continue;
+        }
+        char key[MAX_KEY];
+        size_t key_length = make_key(path, key);
+        struct stat st;
+        LOCK();
+        // not the last of the room: that's for files that get written to
+        int on = g_mode == ON && g_entries < MAX_ENTRIES * 3 / 4;
+        Entry *e = on && key_length ? find(key, key_length, 0) : NULL;
+        int known = e && (e->written || (e->state != UNKNOWN && e->epoch == g_epoch));
+        UNLOCK();
+        if (!on)
+            break;
+        if (!known && key_length && cached_stat(path, &st, __real_stat, 1) == 0)
+            asked++;
+    }
+    closedir(dir);
+    path[length] = 0;
+    return asked;
+}
+
 // Called once when loading is over: stops reading ahead, frees what wasn't used and writes the list
 // for the next start. Takes a while (the SD card), so not on the main thread. out gets the files and
 // bytes used from memory, the files read for nothing, the files the game got to first, and the
@@ -796,6 +838,13 @@ void switch2host_read_ahead_end(int64_t *out)
     for (int i = 0; i < count; i++)
         free(notes[i].path);
     free(notes);
+}
+
+// Called once after that, also not on the main thread. Returns the number of files it asked about.
+int64_t switch2host_ask_about_mods(void)
+{
+    char path[MAX_KEY] = "/switch/stardew/Mods";
+    return ask_about_all(path, strlen(path), 0);
 }
 
 // For the log: questions answered from memory and by the SD card, the paths held, and whether it's on.

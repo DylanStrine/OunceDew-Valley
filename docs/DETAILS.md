@@ -115,6 +115,10 @@ graphics driver's 16 MiB pieces. libounce's malloc can fit only one such piece i
 heap, so with a big mod pack the driver ran out (wrong textures) with 1.5 GiB still free. Lines in
 `native.log` that start with `memory:` show what is in use; `REFUSED` means it really ran out.
 
+It sets aside 6.75 GiB in one piece when the first of them is needed, with the GC's segments at one end and the rest at
+the other. Many smaller pieces, as before, were left with gaps that nothing fitted in after a few hours, about 1 GiB
+in all, and the game then stopped for a second twice a minute while the GC looked for room.
+
 The same file stops the runtime from setting aside 1 GiB for compiled code when it starts, which this
 port doesn't use (compiled code goes into kaiHEN's own memory). That leaves the GC more room for new
 segments; when it was refused them, the game froze for about 3 seconds every few seconds.
@@ -130,6 +134,9 @@ Loading reads thousands of small files, and opening each one on the SD card take
 first save, to `cache/read-order.txt`. On the next start a spare thread reads them in that order just ahead of the
 game (at most 96 MiB waiting, files up to 16 MiB). The first start after installing only makes the list.
 SMAPI's log has a line starting with `Reading ahead:` that says how much it helped.
+
+After that, the thread asks the SD card about the other files in the `Mods` folder, so that Content Patcher's checks for
+files it uses for the first time, often on the way into an area, are answered from memory.
 
 ## Starting faster from the second time
 
@@ -179,13 +186,27 @@ Installed by `make smapi` into `Mods/SwitchTweaks`. It:
 - **Profiler**, with empty `debug_logs.txt` and `profile.txt` files: the host looks at the main thread 400
   times a second (`host/source-mg/profiler.c`), and every 20 s SMAPI's log gets a `profile:` report of the
   game, mod and driver code it was in. Native addresses are offsets in `host/stardew.elf` from the same
-  build. The log gets long and the game a little slower, so only for tests.
+  build. Every minute in a save, a `profile of the pauses` has what was going on inside the short freezes (changing
+  areas, the ten-minute update, the start of the day). The log gets long and the game a little slower, so only for tests.
 - **NPC Map Locations** works out where every NPC is twice a second, even with no map showing (about
   17 ms each time with a big mod pack). In single-player it's now only done while the map page is open,
   and every 2 s for that mod's minimap.
 - **Content Patcher Animations** notes each sprite drawn, to know which textures to animate, and parses the
   texture's asset name each time (about a fifth of the main thread's time on a busy farm). Each texture is
   now noted in one picture out of 8; the mod only asks whether it was drawn in the last 5 seconds.
+- **NPCs' daily paths** (`NpcPaths.cs`). Each night the game works out where every NPC walks the next day. The same
+  search, with each tile's checks made once and plain arrays instead of objects, finds the same paths faster.
+- **Farm Type Manager** reads the kinds of ground of a whole map for each spawn area, at the start of each day. While
+  it spawns, each map is now only read once (`SpawnTiles.cs`). It also takes each tile it tried out of the front of a
+  long list, which moved all the others up; now nothing moves, and the same places are picked (`SpawnPlaces.cs`).
+- **Automate** looks for machines on every tile of every location at the start of the day. Tiles with nothing on them,
+  nearly all, are now passed over before it sets up its search (`MachineTiles.cs`). Only for Automate 2.6.1, the
+  version this was checked against, and not if another mod adds kinds of machines to it.
+- **Map properties** (`MapProperties.cs`). A map has the same few tile property names and values thousands of times;
+  they're now read into one string each instead of a new one every time.
+- **The game's `.xnb` files** are unpacked by the host (`host/source-mg/lzx.c`, `XnbFiles.cs`) instead of by MonoGame's
+  C# decoder. The results are the same for all 3541 packed files of the game, about 3 times faster on a Mac. If the host
+  doesn't take a file, MonoGame's own decoder gets it.
 - Optionally **spreads the ten-minute update** (`spread_ten_minute.txt`; off by default).
 
 Options, in `Mods/SwitchTweaks/config.json` (created on first run):
@@ -210,6 +231,7 @@ Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
 | `no_mod_cache.txt` | Have SMAPI check and rewrite every mod DLL at each start (don't use `cache/mods/`). |
 | `no_early_mod_scan.txt` | Read the Mods folder after the game is created, as SMAPI does. |
 | `no_ogg_lengths.txt` | Let the game go through each music file for its length. |
+| `managed_xnb.txt` | Unpack the game's `.xnb` files with MonoGame's C# decoder instead of the host's. |
 | `managed_png.txt` | Decode mod PNG images with the C# decoder instead of the host's native libpng one. |
 | `no_early_serializers.txt` | Make the save serializers on the main thread instead of on spare cores during startup. |
 | `no_read_ahead.txt` | Don't read files ahead while loading. |
@@ -220,6 +242,10 @@ Empty files in `sdmc:/switch/stardew/`, besides the ones in the README:
 | `spread_ten_minute.txt` | At each in-game ten minutes, update the other locations a few per frame instead of all in one frame. Off by default: it can make several small stutters in a row. |
 | `no_dialogue_preload.txt` | Don't load every NPC's dialogue at the start of each day. |
 | `no_menu_warmup.txt` | Don't set up a game menu in the background at the start of the first day. |
+| `no_fast_paths.txt` | Use the game's own search for the NPCs' daily paths. |
+| `no_machine_tiles.txt` | Leave Automate's search for machines as it is. |
+| `no_map_properties.txt` | Let xTile read map properties itself. |
+| `no_spawn_tiles.txt` | Leave Farm Type Manager's spawning as it is. |
 | `no_file_check_cache.txt` | Ask the SD card every time something checks whether a file under `Mods` or `Content` exists, instead of remembering (`host/source-mg/stat_cache.c` and SMAPI's `HasFile`). |
 
 ## Display modes
@@ -242,6 +268,10 @@ window API:
   borderless mode, so it's put back in that mode while 4K is chosen.
   Without Switch Tweaks (or with `vanilla.txt`) the switch is ignored. Stardew's own art is pixel art, so 4K gives it
   sharp edges but no new detail; big textures from mods do show more. It's four times the pixels per frame.
+  `2560 x 1440 (docked)` (`1440` in `4k.txt`) keeps the screen at 4K but makes those two pictures 1440 lines high. The
+  CPU boost slows the graphics chip, so while playing at either size it's off, also with `cpu_boost.txt`. With
+  `debug_logs.txt`, `mg: graphics:` lines in `native.log` say how long the graphics chip takes for a picture, and how
+  fast the CPU runs.
 - **120 Hz:** `nwindowSetFrameRates(120, 60, vrr)` asks VI2 for 120 Hz. The game's logic and
   drawing run at a fixed 60 per second (MonoGame's fixed time step), so it still makes 60
   frames; at 120 Hz each one waits at most about 8 ms for the screen instead of about 17 ms.

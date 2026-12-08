@@ -153,6 +153,7 @@ int64_t switch2host_profile_offset(uint64_t pc);
 // stat_cache.c
 void switch2host_stat_cache_counts(uint64_t *out);
 void switch2host_read_ahead_end(int64_t *out);
+int64_t switch2host_ask_about_mods(void);
 // mg_sdl.c
 void switch2host_set_4k(int on);
 // hires.c
@@ -161,6 +162,8 @@ void switch2host_next_texture_size(int w, int h);
 void switch2host_boot_progress(int stage, int done, int total);
 // big_alloc.c
 void switch2host_memory_state(int64_t *out);
+// lzx.c
+int32_t switch2host_lzx_unpack(const uint8_t *in, int32_t in_len, uint8_t *out, int32_t out_len);
 #endif
 
 void *switch2host_resolve(const char *entrypoint_name)
@@ -182,6 +185,8 @@ void *switch2host_resolve(const char *entrypoint_name)
         return (void *)switch2host_stat_cache_counts;
     if (strcmp(entrypoint_name, "read_ahead_end") == 0)
         return (void *)switch2host_read_ahead_end;
+    if (strcmp(entrypoint_name, "ask_about_mods") == 0)
+        return (void *)switch2host_ask_about_mods;
     if (strcmp(entrypoint_name, "set_4k") == 0)
         return (void *)switch2host_set_4k;
     if (strcmp(entrypoint_name, "next_texture_size") == 0)
@@ -190,6 +195,8 @@ void *switch2host_resolve(const char *entrypoint_name)
         return (void *)switch2host_boot_progress;
     if (strcmp(entrypoint_name, "memory_state") == 0)
         return (void *)switch2host_memory_state;
+    if (strcmp(entrypoint_name, "lzx_unpack") == 0)
+        return (void *)switch2host_lzx_unpack;
 #endif
     if (strcmp(entrypoint_name, "png_info") == 0)
         return (void *)switch2host_png_info;
